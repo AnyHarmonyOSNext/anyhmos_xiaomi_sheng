@@ -1,0 +1,21 @@
+{
+  "path": "/system/lib64/platformsdk/libaudio_policy_client.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "6e6c244131dedd82f13e0e13ef476ab8667790a783d7a889506486e920889948",
+  "output_sha256": "57517ee44c6c06c23df3cf2db5cd410ed777a6a9e4c74e3c10afbee4667842a7",
+  "changes": [
+    {
+      "offset": 243248,
+      "before": "80020012",
+      "after": "00008052"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 239768,
+      "new_offset": 243248
+    }
+  ],
+  "device_validated": false
+}

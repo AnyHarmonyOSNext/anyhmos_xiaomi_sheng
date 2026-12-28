@@ -19,9 +19,11 @@
 namespace OHOS::HDI::Display::Buffer::V1_0 {
 namespace {
 constexpr int32_t OK = 0, FAIL = -1, INVALID = -3, UNSUPPORTED = -5;
+constexpr uint64_t SHENG_USAGE_UBWC = (1ULL << 44);
 constexpr uint64_t SUPPORTED_USAGE = 3 | (1ULL << 3) | (1ULL << 4) |
     (1ULL << 6) | (1ULL << 7) | (1ULL << 8) | (1ULL << 9) |
-    (1ULL << 10) | (1ULL << 16) | (1ULL << 26) | (1ULL << 27);
+    (1ULL << 10) | (1ULL << 14) | (1ULL << 15) | (1ULL << 16) |
+    (1ULL << 26) | (1ULL << 27) | SHENG_USAGE_UBWC;
 #ifndef ACE5_LINEAR_STRIDE_ALIGNMENT
 #define ACE5_LINEAR_STRIDE_ALIGNMENT 256
 #endif
@@ -31,7 +33,29 @@ constexpr uint64_t MAX_SIZE = 256ULL * 1024 * 1024;
 constexpr uint64_t CACHED_MEDIA = 1ULL << 5;
 constexpr uint64_t PREFER_NO_PADDING = 1ULL << 26;
 bool IsPlanar420(uint32_t format) { return format == 28 || format == 29; }
-bool IsYuv420(uint32_t format) { return format == 24 || format == 25 || IsPlanar420(format); }
+bool IsP010(uint32_t format) { return format == 35 || format == 36; }
+bool IsYuv420(uint32_t format) { return format == 24 || format == 25 || IsPlanar420(format) || IsP010(format); }
+bool IsUbwcFormat(uint32_t format) { return format == 11 || format == 12 || format == 19 || format == 20; }
+bool IsUbwcCandidate(uint32_t width, uint32_t height, uint64_t usage, uint32_t format)
+{
+    if (!IsUbwcFormat(format) || width < 64 || height < 64) return false;
+    // Reject CPU_READ, CPU_WRITE, ASSIGN_SIZE, PROTECTED, CPU_READ_OFTEN
+    if (usage & ((1ULL << 0) | (1ULL << 1) | (1ULL << 7) | (1ULL << 11) | (1ULL << 16))) return false;
+    const uint64_t hwMask = (1ULL << 8) | (1ULL << 9) | (1ULL << 10);
+    if ((usage & hwMask) == 0) return false;
+    return true;
+}
+void ComputeUbwcLayout32(uint32_t width, uint32_t height, uint32_t &stride, uint64_t &size)
+{
+    const uint32_t pixelPitch = (width * 4U + 255U) & ~255U;
+    const uint32_t alignedH = (height + 15U) & ~15U;
+    const uint64_t pixelSize = (uint64_t(pixelPitch) * alignedH + 4095ULL) & ~4095ULL;
+    const uint32_t metaPitch = (((width + 15U) / 16U) + 63U) & ~63U;
+    const uint32_t metaHeight = (((height + 3U) / 4U) + 15U) & ~15U;
+    const uint64_t metaSize = (uint64_t(metaPitch) * metaHeight + 4095ULL) & ~4095ULL;
+    stride = pixelPitch;
+    size = metaSize + pixelSize;
+}
 unsigned BytesPerPixel(uint32_t format)
 {
     switch (format) {
@@ -44,7 +68,7 @@ bool Layout(uint32_t width, uint32_t height, uint64_t usage, uint32_t format,
     uint32_t &stride, uint64_t &size)
 {
     const bool yuv = IsYuv420(format);
-    unsigned bpp = yuv ? 1 : BytesPerPixel(format);
+    unsigned bpp = IsP010(format) ? 2 : yuv ? 1 : BytesPerPixel(format);
     // The native software video decoder requests DMA | MMZ_CACHE. The system
     // DMA heap is cached and synchronized through DMA_BUF_IOCTL_SYNC. This does
     // not provide MMZ/physical-contiguous memory or protected allocations.
@@ -60,6 +84,11 @@ bool Layout(uint32_t width, uint32_t height, uint64_t usage, uint32_t format,
     }
     if (!width || !height || width > 16384 || height > 16384 || !bpp ||
         (usage & ~allowed) || (yuv && ((width | height) & 1))) return false;
+    if (IsUbwcFormat(format) && ((usage & SHENG_USAGE_UBWC) || IsUbwcCandidate(width, height, usage, format))) {
+        if (width < 64 || height < 64) return false;
+        ComputeUbwcLayout32(width, height, stride, size);
+        return size <= MAX_SIZE;
+    }
     // Image decoding requests PREFER_NO_PADDING and ALLOC_NO_IPC. The latter
     // is a caller-side allocation-routing hint, with no extra memory layout.
     // CPU-decoded images can later become GPU textures. PREFER_NO_PADDING
@@ -176,8 +205,10 @@ public:
             (unsigned long long)size); return FAIL; }
         auto *h = static_cast<BufferHandle *>(calloc(1, sizeof(BufferHandle)));
         if (!h) { close(request.fd); return FAIL; }
+        const bool ubwc = IsUbwcCandidate(info.width, info.height, info.usage, info.format);
         h->fd = request.fd; h->width = info.width; h->height = info.height;
-        h->stride = stride; h->size = size; h->format = info.format; h->usage = info.usage;
+        h->stride = stride; h->size = size; h->format = info.format;
+        h->usage = ubwc ? (info.usage | SHENG_USAGE_UBWC) : info.usage;
         if (info.format != 38) {
             void *p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, h->fd, size - 4096);
             if (p == MAP_FAILED) { close(h->fd); free(h); return FAIL; }
@@ -187,6 +218,13 @@ public:
             munmap(p, 4096);
         }
         handle = h;
+        if (ubwc) {
+            static uint32_t ubwcCount = 0;
+            uint32_t n = __atomic_fetch_add(&ubwcCount, 1, __ATOMIC_RELAXED);
+            if (n < 12) Ace5Log("UBWC_ALLOC #%u w=%u h=%u fmt=%u stride=%u size=%llu usage=0x%llx",
+                n + 1, info.width, info.height, info.format, stride, (unsigned long long)size,
+                (unsigned long long)h->usage);
+        }
         Ace5Log("AllocMem success fd=%d stride=%u size=%llu", h->fd, stride,
             (unsigned long long)size);
         return OK;
@@ -204,6 +242,12 @@ public:
     void *Mmap(const BufferHandle &handle) const override
     {
         if (!Valid(handle)) return nullptr;
+        if (handle.usage & SHENG_USAGE_UBWC) {
+            static uint32_t warnCount = 0;
+            if (__atomic_fetch_add(&warnCount, 1, __ATOMIC_RELAXED) < 12)
+                Ace5Log("UBWC_MMAP_WARN w=%d h=%d fmt=%d usage=0x%llx",
+                    handle.width, handle.height, handle.format, (unsigned long long)handle.usage);
+        }
         auto &h = const_cast<BufferHandle &>(handle);
         if (h.virAddr && h.virAddr != MAP_FAILED) return h.virAddr;
         void *p = mmap(nullptr, h.size, PROT_READ | PROT_WRITE, MAP_SHARED, h.fd, 0);

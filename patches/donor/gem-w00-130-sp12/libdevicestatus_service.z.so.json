@@ -1,0 +1,33 @@
+{
+  "path": "/system/lib64/libdevicestatus_service.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "96690550bedeeb2f4bd3e8097f5e02232463030ca52ea934ce609a484758ae22",
+  "output_sha256": "2c2d66ceec7624726139f1641f4e4b308e67897d5047130a7eb721d3b1a6168d",
+  "changes": [
+    {
+      "offset": 523672,
+      "before": "77010094",
+      "after": "1f2003d5"
+    },
+    {
+      "offset": 523692,
+      "before": "db010094",
+      "after": "1f2003d5"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "disasm_verified_vaddr",
+      "vaddr": "0x80d98",
+      "offset": 523672,
+      "desc": "DeviceStatusService::OnStart call 1"
+    },
+    {
+      "kind": "disasm_verified_vaddr",
+      "vaddr": "0x80dac",
+      "offset": 523692,
+      "desc": "DeviceStatusService::OnStart call 2"
+    }
+  ],
+  "device_validated": false
+}

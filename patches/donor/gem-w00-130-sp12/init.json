@@ -1,0 +1,21 @@
+{
+  "path": "/system/bin/init",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "477465a901caa289d17cc6d4e2f5de18d2a7519df089b6a97195fd95230a04df",
+  "output_sha256": "52a74960e1121ff54cb7322be87f5a3a81c047d0903e93591313e1b54bf0894d",
+  "changes": [
+    {
+      "offset": 38475,
+      "before": "6574632f696e697400",
+      "after": "6574632f73686e6700"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "unique_str",
+      "old_offset": 38241,
+      "new_offset": 38475
+    }
+  ],
+  "device_validated": false
+}

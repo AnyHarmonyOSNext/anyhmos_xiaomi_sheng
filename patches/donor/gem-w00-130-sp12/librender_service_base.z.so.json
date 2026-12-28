@@ -1,0 +1,36 @@
+{
+  "path": "/system/lib64/librender_service_base.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "993e96cb59ba717f44fcf02df801ef5ca63b7f0ea031d846abcf4357914e3408",
+  "output_sha256": "bacf2280c936dc06f4f07024907f2fdf7e86142c667234690443e7e2a6e49bda",
+  "changes": [
+    {
+      "offset": 4147148,
+      "before": "09009052",
+      "after": "09008452"
+    },
+    {
+      "offset": 4143364,
+      "before": "e9008052",
+      "after": "e9028052"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "disasm_verified",
+      "offset": 4469148,
+      "desc": "CommitTransaction sync flag (vaddr 0x44419c)"
+    },
+    {
+      "kind": "disasm_verified",
+      "offset": 4147148,
+      "desc": "CreateVkImage exact_win52"
+    },
+    {
+      "kind": "disasm_verified",
+      "offset": 4143364,
+      "desc": "MakeBackendTextureFromNativeBuffer (vaddr 0x3f4904)"
+    }
+  ],
+  "device_validated": false
+}

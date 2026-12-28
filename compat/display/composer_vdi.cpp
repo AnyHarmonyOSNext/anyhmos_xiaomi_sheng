@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <mutex>
+#include <condition_variable>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -79,6 +80,41 @@ int scanoutPolicy = 0;
 uint64_t policyReadTime = 0, directFrames = 0, directFailures = 0, frameAtomicTotal = 0, frameAtomicEnd = 0;
 bool requireClientFrame = false, directAppliedError = false, planeRulesApplied = false;
 bool directReleaseUnavailable = false;
+struct RetiredFb { uint32_t fb; int fence; };
+std::vector<RetiredFb> retiredFbs;
+constexpr uint64_t SHENG_USAGE_UBWC = (1ULL << 44);
+constexpr uint64_t SHENG_MOD_QCOM_COMPRESSED = 0x0500000000000001ULL;
+struct CachedFb {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    int width = 0, height = 0, stride = 0, format = 0;
+    bool ubwc = false;
+    uint32_t fb = 0;
+    uint64_t lastUse = 0;
+};
+std::vector<CachedFb> fbCache;
+uint64_t fbCacheTick = 0;
+constexpr size_t kMaxCachedFbs = 16;
+bool inFenceSupported = true;
+bool inFenceLogged = false;
+uint64_t ebusyCount = 0;
+bool needModeset = true;
+int lastPresentFence = -1;
+bool nonblockLogged = false;
+unsigned nonblockFallbacks = 0;
+struct DirectCacheKey {
+    uint32_t layerId = 0;
+    int width = 0, height = 0, stride = 0, format = 0;
+    int64_t size = 0;
+    bool valid = false;
+} preparedDirectKey;
+struct DirectValidatedShape {
+    int width = 0, height = 0, stride = 0, format = 0;
+    int64_t size = 0;
+    uint64_t generation = 0;
+    bool valid = false;
+} directValidatedShape;
+uint64_t composerModeGen = 0;
 struct PlaneBlendRules {
     uint32_t id = 0;
     bool queried = false, valid = false;
@@ -106,6 +142,7 @@ bool loggedOffSubmission = false;
 IRect clientCrop{};
 std::vector<IRect> clientDamage;
 std::mutex vsyncMutex;
+std::condition_variable vsyncCv;
 bool vsyncEnabled = false, quit = false, threadStarted = false;
 uint64_t vsyncPeriod = 16666667ULL;
 pthread_t vsyncThread;
@@ -152,15 +189,174 @@ int Property(drmModeAtomicReqPtr request, uint32_t id, uint32_t type,
     drmModeFreeObjectProperties(props);
     return result;
 }
+void ReapRetiredFbs(bool waitAll)
+{
+    auto it = retiredFbs.begin();
+    while (it != retiredFbs.end()) {
+        bool ready = it->fence < 0;
+        if (!ready) {
+            pollfd p{it->fence, POLLIN, 0};
+            int timeout = waitAll ? 50 : 0;
+            int rc;
+            do { rc = poll(&p, 1, timeout); } while (rc < 0 && errno == EINTR);
+            ready = waitAll || rc > 0 || (p.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL));
+        }
+        if (ready) {
+            drmModeRmFB(drm, it->fb);
+            if (it->fence >= 0) close(it->fence);
+            it = retiredFbs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    while (!waitAll && retiredFbs.size() >= 3) {
+        auto oldest = retiredFbs.front();
+        retiredFbs.erase(retiredFbs.begin());
+        if (oldest.fence >= 0) {
+            pollfd p{oldest.fence, POLLIN, 0};
+            int rc;
+            do { rc = poll(&p, 1, 50); } while (rc < 0 && errno == EINTR);
+            close(oldest.fence);
+        }
+        drmModeRmFB(drm, oldest.fb);
+    }
+}
+bool IsFbCached(uint32_t fb)
+{
+    for (const auto &entry : fbCache) {
+        if (entry.fb == fb) return true;
+    }
+    return false;
+}
+bool IsFbInUse(uint32_t fb)
+{
+    if (fb == currentFb) return true;
+    for (const auto &r : retiredFbs) {
+        if (r.fb == fb) return true;
+    }
+    return false;
+}
+uint32_t Format(int format);
+int AddBufferFb(int drmFd, const BufferHandle &b, uint32_t gemHandle, uint32_t *fbOut)
+{
+    const bool isUbwc = (b.usage & SHENG_USAGE_UBWC) != 0;
+    if (isUbwc) {
+        struct drm_mode_fb_cmd2 cmd{};
+        cmd.width = uint32_t(b.width);
+        cmd.height = uint32_t(b.height);
+        cmd.pixel_format = Format(b.format);
+        cmd.flags = DRM_MODE_FB_MODIFIERS;
+        cmd.handles[0] = gemHandle;
+        cmd.pitches[0] = uint32_t(b.stride);
+        cmd.offsets[0] = 0;
+        cmd.modifier[0] = SHENG_MOD_QCOM_COMPRESSED;
+        int rc = ioctl(drmFd, DRM_IOCTL_MODE_ADDFB2, &cmd);
+        int err = errno;
+        static uint32_t ubwcFbLogged = 0;
+        if (ubwcFbLogged < 6) {
+            ++ubwcFbLogged;
+            if (rc == 0) {
+                FILE *mf = fopen("/data/local/tmp/sheng-composer-metrics.txt", "a");
+                if (mf) { fprintf(mf, "UBWC_ADDFB2_OK w=%d h=%d fmt=%d stride=%d fb=%u\n", b.width, b.height, b.format, b.stride, cmd.fb_id); fclose(mf); }
+            } else {
+                FILE *mf = fopen("/data/local/tmp/sheng-composer-metrics.txt", "a");
+                if (mf) { fprintf(mf, "UBWC_ADDFB2_ERR w=%d h=%d fmt=%d stride=%d errno=%d\n", b.width, b.height, b.format, b.stride, err); fclose(mf); }
+            }
+        }
+        *fbOut = cmd.fb_id;
+        errno = err;
+        return rc;
+    }
+    uint32_t handles[4]{gemHandle}, pitches[4]{uint32_t(b.stride)}, offsets[4]{};
+    return drmModeAddFB2(drmFd, b.width, b.height, Format(b.format), handles, pitches, offsets, fbOut, 0);
+}
+uint32_t AcquireBufferFb(const BufferHandle &b, bool &cached, int &errOut, int &cleanupOut)
+{
+    cached = false; errOut = 0; cleanupOut = 0;
+    const bool isUbwc = (b.usage & SHENG_USAGE_UBWC) != 0;
+    struct stat st{};
+    bool keyOk = (fstat(b.fd, &st) == 0 && st.st_ino != 0);
+    if (keyOk) {
+        for (auto &entry : fbCache) {
+            if (entry.dev == st.st_dev && entry.ino == st.st_ino &&
+                entry.width == b.width && entry.height == b.height &&
+                entry.stride == b.stride && entry.format == b.format &&
+                entry.ubwc == isUbwc) {
+                entry.lastUse = ++fbCacheTick;
+                cached = true;
+                return entry.fb;
+            }
+        }
+    }
+    uint32_t handle = 0, fb = 0;
+    if (drmPrimeFDToHandle(drm, b.fd, &handle)) { errOut = errno; return 0; }
+    int rc = AddBufferFb(drm, b, handle, &fb);
+    int error = errno;
+    drm_gem_close closeHandle{handle, 0};
+    int cleanup = ioctl(drm, DRM_IOCTL_GEM_CLOSE, &closeHandle) ? errno : 0;
+    if (rc || cleanup) {
+        if (!rc && drmModeRmFB(drm, fb) && !cleanup) cleanup = errno;
+        errOut = rc ? error : cleanup;
+        cleanupOut = cleanup;
+        return 0;
+    }
+    if (keyOk) {
+        while (fbCache.size() >= kMaxCachedFbs) {
+            size_t victim = fbCache.size();
+            uint64_t oldest = UINT64_MAX;
+            for (size_t i = 0; i < fbCache.size(); ++i) {
+                if (!IsFbInUse(fbCache[i].fb) && fbCache[i].lastUse < oldest) {
+                    oldest = fbCache[i].lastUse;
+                    victim = i;
+                }
+            }
+            if (victim >= fbCache.size()) break;
+            drmModeRmFB(drm, fbCache[victim].fb);
+            fbCache.erase(fbCache.begin() + victim);
+        }
+        fbCache.push_back({st.st_dev, st.st_ino, b.width, b.height, b.stride, b.format, isUbwc, fb, ++fbCacheTick});
+        cached = true;
+    }
+    return fb;
+}
+void ClearFbCache()
+{
+    for (const auto &entry : fbCache) {
+        if (entry.fb == currentFb) continue;
+        drmModeRmFB(drm, entry.fb);
+    }
+    fbCache.clear();
+}
+void RetireCurrentFb(int newPresentFence, bool nonblock)
+{
+    if (!currentFb) return;
+    if (IsFbCached(currentFb)) return;
+    if (nonblock) {
+        int dupFd = newPresentFence >= 0 ? fcntl(newPresentFence, F_DUPFD_CLOEXEC, 0) : -1;
+        retiredFbs.push_back({currentFb, dupFd});
+    } else {
+        drmModeRmFB(drm, currentFb);
+    }
+}
+void SetLastPresentFence(int fd)
+{
+    if (lastPresentFence >= 0) { close(lastPresentFence); lastPresentFence = -1; }
+    if (fd >= 0) lastPresentFence = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
 void CleanupDrm()
 {
     directRelease.Reset(); preparedDirectLayer = 0; requireClientFrame = false; directReleaseUnavailable = false;
+    preparedDirectKey.valid = false; directValidatedShape.valid = false; ++composerModeGen; needModeset = true;
     planeRulesApplied = false; planeBlend[0] = {}; planeBlend[1] = {};
     if (drm >= 0) {
+        ReapRetiredFbs(true);
+        ClearFbCache();
         if (currentFb) drmModeRmFB(drm, currentFb);
         if (modeBlob) drmModeDestroyPropertyBlob(drm, modeBlob);
         close(drm);
     }
+    if (lastPresentFence >= 0) { close(lastPresentFence); lastPresentFence = -1; }
+    retiredFbs.clear();
     drm = -1; connector = crtc = plane = secondPlane = modeBlob = currentFb = 0;
     propertyIds.clear(); displayModes.clear(); selectedMode = 0;
 }
@@ -270,13 +466,15 @@ void *VsyncLoop(void *)
     unsigned previousHardwareSequence = 0;
     bool hardwareSequenceKnown = false;
     for (;;) {
-        bool enabled;
         {
-            std::lock_guard<std::mutex> state(vsyncMutex);
+            std::unique_lock<std::mutex> state(vsyncMutex);
+            if (!vsyncEnabled && !quit) {
+                previous = 0;
+                hardwareSequenceKnown = false;
+                vsyncCv.wait(state, [] { return quit || vsyncEnabled; });
+            }
             if (quit) break;
-            enabled = vsyncEnabled;
         }
-        if (!enabled) { previous = 0; hardwareSequenceKnown = false; usleep(5000); continue; }
         // Only the vblank worker waits here: never hold the commit mutex.
         // Timestamp is the kernel's actual scanout timestamp, not wake time.
         drmVBlank wait{};
@@ -305,6 +503,9 @@ void *VsyncLoop(void *)
             generation = currentGeneration;
             dispatchCount = callbackSum = callbackMax = callbackSlow = 0;
             wakeSum = wakeMax = skipped = 0; hardwareSequenceKnown = false;
+        }
+        if (previous != 0 && timestamp > previous && (timestamp - previous) < (period / 2)) {
+            continue;
         }
         if (previous && timestamp > previous && timestamp - previous < 100000000ULL) {
             uint64_t delta = timestamp - previous;
@@ -415,13 +616,16 @@ bool PlaneBlendProperties(drmModeAtomicReqPtr request, unsigned half, bool opaqu
 }
 // 为当前模式构造双半屏属性，测试请求不申请呈现 fence
 bool ScanoutProperties(drmModeAtomicReqPtr request, uint32_t fb,
-    const IRect &crop, uint64_t *retireFence, uint64_t *releaseFence = nullptr, bool opaque = false)
+    const IRect &crop, uint64_t *retireFence, uint64_t *releaseFence = nullptr, bool opaque = false,
+    bool includeModeset = true, int inFenceFd = -1)
 {
     bool valid = true;
 #define PROP(object, type, name, value) valid &= Property(request, object, type, name, value) >= 0
-    PROP(connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtc);
-    PROP(crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", modeBlob);
-    PROP(crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", 1);
+    if (includeModeset) {
+        PROP(connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtc);
+        PROP(crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", modeBlob);
+        PROP(crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", 1);
+    }
     if (retireFence) PROP(connector, DRM_MODE_OBJECT_CONNECTOR, "RETIRE_FENCE",
         reinterpret_cast<uintptr_t>(retireFence));
     // 层释放使用 CRTC 原生 fence，不复用连接器呈现 fence
@@ -445,6 +649,12 @@ bool ScanoutProperties(drmModeAtomicReqPtr request, uint32_t fb,
         PROP(target, DRM_MODE_OBJECT_PLANE, "CRTC_W", outputWidth);
         PROP(target, DRM_MODE_OBJECT_PLANE, "CRTC_H", mode.vdisplay);
         PROP(target, DRM_MODE_OBJECT_PLANE, "color_fill", 0);
+        if (inFenceFd >= 0 && inFenceSupported) {
+            if (Property(request, target, DRM_MODE_OBJECT_PLANE, "input_fence",
+                    static_cast<uint64_t>(inFenceFd)) < 0) {
+                inFenceSupported = false;
+            }
+        }
         if (opaque || planeRulesApplied) valid &= PlaneBlendProperties(request, half, opaque);
     }
 #undef PROP
@@ -484,9 +694,7 @@ LayerTestResult TestSingleLayer(const Layer &layer)
     const auto &b = layer.buffer.value;
     uint32_t handle = 0, fb = 0;
     if (drmPrimeFDToHandle(drm, b.fd, &handle)) return {FAIL, errno, 0, "import"};
-    uint32_t handles[4]{handle}, pitches[4]{uint32_t(b.stride)}, offsets[4]{};
-    int rc = drmModeAddFB2(drm, b.width, b.height, Format(b.format), handles, pitches,
-        offsets, &fb, 0);
+    int rc = AddBufferFb(drm, b, handle, &fb);
     int error = errno;
     drm_gem_close closeHandle{handle, 0};
     int cleanup = ioctl(drm, DRM_IOCTL_GEM_CLOSE, &closeHandle) ? errno : 0;
@@ -702,6 +910,9 @@ struct SubmitMetrics {
             (unsigned long long)(probes ? probeSum / probes : 0), (unsigned long long)probeMax,
             directRoute ? "DIRECT" : "CLIENT", (unsigned long long)frameAtomicTotal,
             (unsigned long long)frameAtomicEnd);
+        if (ebusyCount) {
+            Metric("EBUSY_COUNT total=%llu", (unsigned long long)ebusyCount);
+        }
         RecordSingleLayerDiagnostic(t[5]);
         uint64_t previousLast = last, previousEntry = lastEntry, previousReturn = lastReturn;
         bool previousRoute = directRoute;
@@ -725,39 +936,117 @@ int Submit(bool testOnly, int32_t *presentFence = nullptr)
     if (!testOnly) submitMetrics.StartRoute(false);
     bool previous = submitMetrics.continuous;
     submitMetrics.continuous = false;
+    if (!testOnly) ReapRetiredFbs(false);
     uint64_t timing[6]{MonotonicNs()};
     const auto &b = client.value;
     if (!Linear(b)) return INVALID;
     if (clientCrop.w < 2 || int64_t(clientCrop.x) + clientCrop.w > b.width ||
         int64_t(clientCrop.y) + clientCrop.h > b.height) return INVALID;
-    if (client.fence >= 0) {
+    bool useInFence = !testOnly && client.fence >= 0 && inFenceSupported;
+    if (client.fence >= 0 && !useInFence) {
         pollfd p{client.fence, POLLIN, 0}; int rc;
         do { rc = poll(&p, 1, 1000); } while (rc < 0 && errno == EINTR);
         if (rc <= 0 || !(p.revents & POLLIN)) return FAIL;
     }
     timing[1] = MonotonicNs();
-    uint32_t handle = 0, fb = 0;
-    if (drmPrimeFDToHandle(drm, b.fd, &handle)) { Log("prime import failed"); return FAIL; }
-    uint32_t handles[4]{handle}, pitches[4]{uint32_t(b.stride)}, offsets[4]{};
-    int rc = drmModeAddFB2(drm, b.width, b.height, Format(b.format), handles, pitches, offsets, &fb, 0);
-    drm_gem_close closeHandle{handle, 0}; ioctl(drm, DRM_IOCTL_GEM_CLOSE, &closeHandle);
-    if (rc) { Log("AddFB2 failed"); return FAIL; }
+    bool fbCached = false; int fbErr = 0, fbClean = 0;
+    uint32_t fb = AcquireBufferFb(b, fbCached, fbErr, fbClean);
+    if (!fb) { errno = fbErr; Log("prime import/AddFB2 failed"); return FAIL; }
     auto *request = drmModeAtomicAlloc();
-    if (!request) { drmModeRmFB(drm, fb); return FAIL; }
+    if (!request) { if (!fbCached) drmModeRmFB(drm, fb); return FAIL; }
     timing[2] = MonotonicNs();
+    bool tryNonblock = !testOnly && !needModeset && currentFb != 0;
     uint64_t retireFence = UINT64_MAX;
-    bool valid = ScanoutProperties(request, fb, clientCrop, testOnly ? nullptr : &retireFence);
+    bool valid = ScanoutProperties(request, fb, clientCrop, testOnly ? nullptr : &retireFence, nullptr, false, !tryNonblock, useInFence ? client.fence : -1);
+    if (useInFence && !inFenceSupported) {
+        useInFence = false;
+        Metric("IN_FENCE_PROP_MISSING direct=0");
+        pollfd p{client.fence, POLLIN, 0}; int pr;
+        do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+        if (pr <= 0 || !(p.revents & POLLIN)) {
+            drmModeAtomicFree(request);
+            if (!fbCached) drmModeRmFB(drm, fb);
+            return FAIL;
+        }
+    }
     timing[3] = MonotonicNs();
-    rc = valid ? drmModeAtomicCommit(drm, request,
-        DRM_MODE_ATOMIC_ALLOW_MODESET | (testOnly ? DRM_MODE_ATOMIC_TEST_ONLY : 0), nullptr) : -1;
+    int rc = -1;
+    if (tryNonblock) {
+        rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr) : -1;
+        int error = errno;
+        if (rc != 0 && error == EBUSY) {
+            ++ebusyCount;
+            if (lastPresentFence >= 0) {
+                pollfd pf{lastPresentFence, POLLIN, 0};
+                int pr; do { pr = poll(&pf, 1, 16); } while (pr < 0 && errno == EINTR);
+            }
+            for (int retry = 0; retry < 8; ++retry) {
+                rc = drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+                error = errno;
+                if (rc == 0 || error != EBUSY) break;
+                usleep(200);
+            }
+        }
+        errno = error;
+        if (rc != 0 && useInFence) {
+            inFenceSupported = false; useInFence = false;
+            Metric("IN_FENCE_FALLBACK errno=%d direct=0", errno);
+            pollfd p{client.fence, POLLIN, 0}; int pr;
+            do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            retireFence = UINT64_MAX;
+            valid = request && ScanoutProperties(request, fb, clientCrop, &retireFence, nullptr, false, false, -1);
+            rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr) : -1;
+        }
+        if (rc != 0) {
+            if (nonblockFallbacks++ < 8) Metric("NONBLOCK_FALLBACK errno=%d direct=0", errno);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            tryNonblock = false;
+            needModeset = true;
+            retireFence = UINT64_MAX;
+            if (request) {
+                valid = ScanoutProperties(request, fb, clientCrop, &retireFence, nullptr, false, true, -1);
+                rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : -1;
+            }
+        } else if (!nonblockLogged) {
+            nonblockLogged = true;
+            Metric("NONBLOCK_ACTIVE first=1 direct=0");
+        }
+    } else {
+        rc = valid ? drmModeAtomicCommit(drm, request,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | (testOnly ? DRM_MODE_ATOMIC_TEST_ONLY : 0), nullptr) : -1;
+        if (rc != 0 && useInFence) {
+            inFenceSupported = false; useInFence = false;
+            Metric("IN_FENCE_FALLBACK errno=%d direct=0", errno);
+            pollfd p{client.fence, POLLIN, 0}; int pr;
+            do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            retireFence = UINT64_MAX;
+            valid = request && ScanoutProperties(request, fb, clientCrop, testOnly ? nullptr : &retireFence, nullptr, false, true, -1);
+            rc = valid ? drmModeAtomicCommit(drm, request,
+                DRM_MODE_ATOMIC_ALLOW_MODESET | (testOnly ? DRM_MODE_ATOMIC_TEST_ONLY : 0), nullptr) : -1;
+        }
+    }
+    if (!rc && useInFence && !inFenceLogged) {
+        inFenceLogged = true;
+        Metric("IN_FENCE_ACTIVE first=1");
+    }
     timing[4] = MonotonicNs();
     if (!rc && !testOnly) { ++frameAtomicTotal; frameAtomicEnd = timing[4]; }
-    drmModeAtomicFree(request);
+    if (request) drmModeAtomicFree(request);
     // 失败提交也可能已创建 fence，未移交的描述符由作用域释放
     OwnedFence present(retireFence <= INT_MAX ? int(retireFence) : -1);
     if (present.fd >= 0) fcntl(present.fd, F_SETFD, FD_CLOEXEC);
-    if (rc || testOnly) drmModeRmFB(drm, fb);
-    else { if (currentFb) drmModeRmFB(drm, currentFb); currentFb = fb; }
+    if (rc || testOnly) { if (!fbCached) drmModeRmFB(drm, fb); }
+    else {
+        needModeset = false;
+        RetireCurrentFb(present.fd, tryNonblock);
+        currentFb = fb;
+        SetLastPresentFence(present.fd);
+    }
     timing[5] = MonotonicNs();
     FenceObservation observation;
     if (!rc && !testOnly) observation = ObserveFence(present.fd);
@@ -765,7 +1054,7 @@ int Submit(bool testOnly, int32_t *presentFence = nullptr)
         *presentFence = present.Take();
         static bool reported = false;
         if (!reported) {
-            Metric("PRESENT_FENCE first_fd=%d blocking_commit=1", *presentFence);
+            Metric("PRESENT_FENCE first_fd=%d blocking_commit=%d", *presentFence, tryNonblock ? 0 : 1);
             reported = true;
         }
     }
@@ -788,52 +1077,132 @@ int SubmitDirect(uint32_t layerId, const Layer &layer, int32_t &presentFence)
     bool previous = submitMetrics.continuous;
     submitMetrics.continuous = false;
     presentFence = -1;
+    ReapRetiredFbs(false);
     uint64_t timing[6]{MonotonicNs()};
     const auto &b = layer.buffer.value;
-    if (layer.buffer.fence >= 0) {
+    bool useInFence = layer.buffer.fence >= 0 && inFenceSupported;
+    if (layer.buffer.fence >= 0 && !useInFence) {
         pollfd p{layer.buffer.fence, POLLIN, 0}; int rc;
         do { rc = poll(&p, 1, 1000); } while (rc < 0 && errno == EINTR);
         if (rc <= 0 || !(p.revents & POLLIN) || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return FAIL;
     }
     timing[1] = MonotonicNs();
-    uint32_t handle = 0, fb = 0;
-    if (drmPrimeFDToHandle(drm, b.fd, &handle)) return FAIL;
-    uint32_t handles[4]{handle}, pitches[4]{uint32_t(b.stride)}, offsets[4]{};
-    int rc = drmModeAddFB2(drm, b.width, b.height, Format(b.format), handles, pitches, offsets, &fb, 0);
-    int error = errno;
-    drm_gem_close closeHandle{handle, 0};
-    int cleanup = ioctl(drm, DRM_IOCTL_GEM_CLOSE, &closeHandle) ? errno : 0;
-    if (rc || cleanup) {
-        if (!rc && drmModeRmFB(drm, fb) && !cleanup) cleanup = errno;
+    bool fbCached = false; int error = 0, cleanup = 0;
+    uint32_t fb = AcquireBufferFb(b, fbCached, error, cleanup);
+    if (!fb) {
         if (cleanup) singleLayerCleanupError = cleanup;
-        errno = rc ? error : cleanup; return FAIL;
+        errno = error; return FAIL;
     }
     auto *request = drmModeAtomicAlloc();
     if (!request) {
         error = errno;
-        if (drmModeRmFB(drm, fb)) singleLayerCleanupError = errno;
+        if (!fbCached && drmModeRmFB(drm, fb)) singleLayerCleanupError = errno;
         errno = error; return FAIL;
     }
     timing[2] = MonotonicNs();
+    bool tryNonblock = !needModeset && currentFb != 0;
     uint64_t presentSlot = UINT64_MAX, releaseSlot = UINT64_MAX;
-    bool valid = ScanoutProperties(request, fb, layer.crop, &presentSlot, &releaseSlot, true);
+    bool valid = ScanoutProperties(request, fb, layer.crop, &presentSlot, &releaseSlot, true, !tryNonblock, useInFence ? layer.buffer.fence : -1);
+    if (useInFence && !inFenceSupported) {
+        useInFence = false;
+        Metric("IN_FENCE_PROP_MISSING direct=1");
+        pollfd p{layer.buffer.fence, POLLIN, 0}; int pr;
+        do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+        if (pr <= 0 || !(p.revents & POLLIN) || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            drmModeAtomicFree(request);
+            if (!fbCached && drmModeRmFB(drm, fb)) singleLayerCleanupError = errno;
+            return FAIL;
+        }
+    }
     timing[3] = MonotonicNs();
-    rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : FAIL;
-    error = errno;
+    int rc = FAIL;
+    if (tryNonblock) {
+        rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr) : FAIL;
+        error = errno;
+        if (rc != 0 && error == EBUSY) {
+            ++ebusyCount;
+            if (lastPresentFence >= 0) {
+                pollfd pf{lastPresentFence, POLLIN, 0};
+                int pr; do { pr = poll(&pf, 1, 16); } while (pr < 0 && errno == EINTR);
+            }
+            for (int retry = 0; retry < 8; ++retry) {
+                rc = drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+                error = errno;
+                if (rc == 0 || error != EBUSY) break;
+                usleep(200);
+            }
+        }
+        if (rc != 0 && useInFence) {
+            inFenceSupported = false; useInFence = false;
+            Metric("IN_FENCE_FALLBACK errno=%d direct=1", error);
+            pollfd p{layer.buffer.fence, POLLIN, 0}; int pr;
+            do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            presentSlot = UINT64_MAX; releaseSlot = UINT64_MAX;
+            valid = request && ScanoutProperties(request, fb, layer.crop, &presentSlot, &releaseSlot, true, false, -1);
+            rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_NONBLOCK, nullptr) : FAIL;
+            error = errno;
+        }
+        if (rc != 0) {
+            if (nonblockFallbacks++ < 8) Metric("NONBLOCK_FALLBACK errno=%d direct=1", error);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            tryNonblock = false;
+            needModeset = true;
+            presentSlot = UINT64_MAX; releaseSlot = UINT64_MAX;
+            if (request) {
+                valid = ScanoutProperties(request, fb, layer.crop, &presentSlot, &releaseSlot, true, true, -1);
+                rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : FAIL;
+                error = errno;
+            }
+        } else if (!nonblockLogged) {
+            nonblockLogged = true;
+            Metric("NONBLOCK_ACTIVE first=1 direct=1");
+        }
+    } else {
+        rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : FAIL;
+        error = errno;
+        if (rc != 0 && useInFence) {
+            inFenceSupported = false; useInFence = false;
+            Metric("IN_FENCE_FALLBACK errno=%d direct=1", error);
+            pollfd p{layer.buffer.fence, POLLIN, 0}; int pr;
+            do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+            drmModeAtomicFree(request);
+            request = drmModeAtomicAlloc();
+            presentSlot = UINT64_MAX; releaseSlot = UINT64_MAX;
+            valid = request && ScanoutProperties(request, fb, layer.crop, &presentSlot, &releaseSlot, true, true, -1);
+            rc = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : FAIL;
+            error = errno;
+        }
+    }
+    if (!rc && useInFence && !inFenceLogged) {
+        inFenceLogged = true;
+        Metric("IN_FENCE_ACTIVE first=1");
+    }
     timing[4] = MonotonicNs();
     if (!rc) { ++frameAtomicTotal; frameAtomicEnd = timing[4]; }
-    drmModeAtomicFree(request);
+    if (request) drmModeAtomicFree(request);
     OwnedFence present(presentSlot <= INT_MAX ? int(presentSlot) : -1);
     OwnedFence release(releaseSlot <= INT_MAX ? int(releaseSlot) : -1);
     if (present.fd >= 0) fcntl(present.fd, F_SETFD, FD_CLOEXEC);
     if (release.fd >= 0) fcntl(release.fd, F_SETFD, FD_CLOEXEC);
     if (rc) {
-        if (drmModeRmFB(drm, fb)) singleLayerCleanupError = errno;
+        if (!fbCached && drmModeRmFB(drm, fb)) singleLayerCleanupError = errno;
         errno = error; return FAIL;
     }
     // 已应用的提交必须保留新 framebuffer，不能按提交失败回收
-    if (currentFb && drmModeRmFB(drm, currentFb)) singleLayerCleanupError = errno;
+    needModeset = false;
+    if (currentFb && !IsFbCached(currentFb)) {
+        if (tryNonblock) {
+            int dupFd = present.fd >= 0 ? fcntl(present.fd, F_DUPFD_CLOEXEC, 0) : -1;
+            retiredFbs.push_back({currentFb, dupFd});
+        } else if (drmModeRmFB(drm, currentFb)) {
+            singleLayerCleanupError = errno;
+        }
+    }
     currentFb = fb; planeRulesApplied = true;
+    SetLastPresentFence(present.fd);
     timing[5] = MonotonicNs();
     if (release.fd < 0) {
         directAppliedError = true; directReleaseUnavailable = true; directRelease.Reset();
@@ -857,14 +1226,26 @@ int SubmitDirect(uint32_t layerId, const Layer &layer, int32_t &presentFence)
 void PrepareSingleLayer(bool &needFlushFb)
 {
     RefreshScanoutPolicy(MonotonicNs());
-    preparedDirectLayer = 0; needFlushFb = true;
+    preparedDirectLayer = 0; preparedDirectKey.valid = false; needFlushFb = true;
     if (scanoutPolicy != 2 || requireClientFrame || directAppliedError ||
         singleLayerCleanupError || layers.size() != 1) return;
     const auto &entry = *layers.begin();
     if (SingleLayerReason(entry.second)) return;
-    LayerTestResult test = TestSingleLayer(entry.second);
-    if (test.cleanup) singleLayerCleanupError = test.cleanup;
-    if (test.result) return;
+    const auto &b = entry.second.buffer.value;
+    bool shapeCached = directValidatedShape.valid &&
+        directValidatedShape.generation == composerModeGen &&
+        directValidatedShape.width == b.width &&
+        directValidatedShape.height == b.height &&
+        directValidatedShape.stride == b.stride &&
+        directValidatedShape.format == b.format &&
+        directValidatedShape.size == b.size;
+    if (!shapeCached) {
+        LayerTestResult test = TestSingleLayer(entry.second);
+        if (test.cleanup) singleLayerCleanupError = test.cleanup;
+        if (test.result) return;
+        directValidatedShape = {b.width, b.height, b.stride, b.format, b.size, composerModeGen, true};
+    }
+    preparedDirectKey = {entry.first, b.width, b.height, b.stride, b.format, b.size, true};
     preparedDirectLayer = entry.first; needFlushFb = false;
 }
 // 跳过重绘后的失败不使用旧客户端帧，保留旧扫描并重新协商
@@ -883,15 +1264,24 @@ int CommitFrame(int32_t &fence)
     int result = FAIL;
     fence = -1;
     if (!requestedPowerOn) {
-        preparedDirectLayer = 0; return OK;
+        preparedDirectLayer = 0; preparedDirectKey.valid = false; return OK;
     }
     if (eligible) {
-        LayerTestResult test = TestSingleLayer(it->second);
-        if (test.cleanup) singleLayerCleanupError = test.cleanup;
-        if (!test.result) result = SubmitDirect(selected, it->second, fence);
+        const auto &b = it->second.buffer.value;
+        bool cacheHit = preparedDirectKey.valid && preparedDirectKey.layerId == selected &&
+            b.width == preparedDirectKey.width && b.height == preparedDirectKey.height &&
+            b.stride == preparedDirectKey.stride && b.format == preparedDirectKey.format &&
+            b.size == preparedDirectKey.size;
+        if (cacheHit) {
+            result = SubmitDirect(selected, it->second, fence);
+        } else {
+            LayerTestResult test = TestSingleLayer(it->second);
+            if (test.cleanup) singleLayerCleanupError = test.cleanup;
+            if (!test.result) result = SubmitDirect(selected, it->second, fence);
+        }
     }
     if (result) {
-        ++directFailures; preparedDirectLayer = 0; requireClientFrame = true;
+        ++directFailures; preparedDirectLayer = 0; preparedDirectKey.valid = false; directValidatedShape.valid = false; requireClientFrame = true;
         submitMetrics.continuous = false;
     }
     return result;
@@ -924,6 +1314,7 @@ int BlackPowerOn()
     close(alloc.fd);
     if (result) return FAIL;
     clientCrop = {0, 0, mode.hdisplay, mode.vdisplay};
+    needModeset = true; preparedDirectKey.valid = false; directValidatedShape.valid = false; ++composerModeGen;
     return Submit(false);
 }
 // 采用先检验模式再提交的方法，失败时保留目前状态防止黑砖救不了
@@ -950,6 +1341,7 @@ int ChangeMode(uint32_t modeId)
     }
     uint32_t previousBlob = modeBlob;
     mode = candidate; modeBlob = candidateBlob; selectedMode = modeId;
+    needModeset = true; preparedDirectKey.valid = false; directValidatedShape.valid = false; ++composerModeGen;
     {
         std::lock_guard<std::mutex> state(vsyncMutex);
         vsyncPeriod = Period(); ++modeGeneration;
@@ -968,6 +1360,7 @@ extern "C" int32_t LoadVdiImpl() { std::lock_guard<std::mutex> lock(mutex); retu
 extern "C" int32_t DestroyVdiImpl()
 {
     { std::lock_guard<std::mutex> lock(vsyncMutex); quit = true; }
+    vsyncCv.notify_all();
     if (threadStarted) pthread_join(vsyncThread, nullptr);
     std::lock_guard<std::mutex> lock(mutex);
     threadStarted = false;
@@ -1048,10 +1441,11 @@ extern "C" int32_t SetDisplayPowerStatus(uint32_t id, V::DispPowerStatus status)
     const bool previousRequest = requestedPowerOn;
     // ON must be able to submit the retained client buffer. Restore the prior
     // request if the atomic power transition fails, instead of claiming success.
-    if (wanted) requestedPowerOn = true;
+    if (wanted) { requestedPowerOn = true; needModeset = true; preparedDirectKey.valid = false; directValidatedShape.valid = false; ++composerModeGen; }
     int result;
     if (wanted) result = client.value.fd >= 0 ? Submit(false) : BlackPowerOn();
     else {
+        ReapRetiredFbs(true);
         auto *request = drmModeAtomicAlloc();
         if (!request) return FAIL;
         // SHENG_FULL_POWER_OFF_V1: detach all objects, so reactivation
@@ -1066,7 +1460,11 @@ extern "C" int32_t SetDisplayPowerStatus(uint32_t id, V::DispPowerStatus status)
         valid &= Property(request, crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", 0) >= 0;
         result = valid ? drmModeAtomicCommit(drm, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) : FAIL;
         drmModeAtomicFree(request);
-        if (!result && currentFb) { drmModeRmFB(drm, currentFb); currentFb = 0; }
+        if (!result) {
+            ClearFbCache();
+            if (currentFb) { drmModeRmFB(drm, currentFb); currentFb = 0; }
+            needModeset = true; preparedDirectKey.valid = false; directValidatedShape.valid = false; ++composerModeGen; SetLastPresentFence(-1);
+        }
     }
     if (!result) {
         requestedPowerOn = wanted;
@@ -1080,6 +1478,15 @@ extern "C" int32_t SetDisplayPowerStatus(uint32_t id, V::DispPowerStatus status)
 }
 // Donor UI is 0..255; its display pipeline sends a distinct 0..65535 HDI unit.
 // Verified original LUT has 65535 entries and real UI requests exceed 255.
+std::mutex backlightMutex;
+uint32_t cachedMaxBrightness = 0;
+uint64_t lastBacklightLogNs = 0;
+uint64_t BacklightNowNs()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+}
 int ReadPanelValue(const char *name, uint32_t &value)
 {
     char path[160]; snprintf(path,sizeof(path),"/sys/class/backlight/panel0-backlight/%s",name);
@@ -1087,26 +1494,44 @@ int ReadPanelValue(const char *name, uint32_t &value)
     unsigned n=0; int result=fscanf(file,"%u",&n); fclose(file);
     if(result!=1)return FAIL; value=n; return OK;
 }
+int ReadPanelMaxBrightnessLocked(uint32_t &maximum)
+{
+    if (!cachedMaxBrightness) {
+        uint32_t val = 0;
+        if (ReadPanelValue("max_brightness", val) || !val) return FAIL;
+        cachedMaxBrightness = val;
+    }
+    maximum = cachedMaxBrightness;
+    return OK;
+}
 extern "C" int32_t GetDisplayBacklight(uint32_t id, uint32_t &level)
 {
-    DEVICE_LOCK(id); uint32_t maximum=0,native=0;
-    if(ReadPanelValue("max_brightness",maximum)||!maximum||ReadPanelValue("brightness",native)||native>maximum)return FAIL;
+    if (id != 0) return INVALID;
+    std::lock_guard<std::mutex> lock(backlightMutex);
+    uint32_t maximum=0,native=0;
+    if(ReadPanelMaxBrightnessLocked(maximum)||ReadPanelValue("brightness",native)||native>maximum)return FAIL;
     level=(uint64_t(native)*65535+maximum/2)/maximum; return OK;
 }
 extern "C" int32_t SetDisplayBacklight(uint32_t id, uint32_t level)
 {
-    DEVICE_LOCK(id);
-    Metric("BACKLIGHT_REQUEST raw=%u supported_max=65535", level);
+    if (id != 0) return INVALID;
+    std::lock_guard<std::mutex> lock(backlightMutex);
     if(level>65535){Metric("BACKLIGHT_REJECT raw=%u",level);return INVALID;}
     uint32_t maximum=0;
-    if(ReadPanelValue("max_brightness",maximum)||!maximum)return FAIL;
+    if(ReadPanelMaxBrightnessLocked(maximum))return FAIL;
     uint32_t native=(uint64_t(level)*maximum+32767)/65535;
     int fd=open("/sys/class/backlight/panel0-backlight/brightness",O_WRONLY|O_CLOEXEC);
     if(fd<0)return FAIL; char text[32]; int length=snprintf(text,sizeof(text),"%u\n",native);
     ssize_t written; do{written=write(fd,text,length);}while(written<0&&errno==EINTR); int saved=errno;close(fd);errno=saved;
     if(written!=length)return FAIL; uint32_t observed=0;
     if(ReadPanelValue("brightness",observed)||observed!=native)return FAIL;
-    Metric("BACKLIGHT_APPLIED raw=%u native=%u max=%u verified=%u",level,native,maximum,observed);Ace5Log("backlight level=%u native=%u max=%u verified=%u",level,native,maximum,observed);return OK;
+    uint64_t nowNs = BacklightNowNs();
+    if (native == 0 || native == maximum || nowNs - lastBacklightLogNs >= 500000000ULL) {
+        lastBacklightLogNs = nowNs;
+        Metric("BACKLIGHT_APPLIED raw=%u native=%u max=%u verified=%u",level,native,maximum,observed);
+        Ace5Log("backlight level=%u native=%u max=%u verified=%u",level,native,maximum,observed);
+    }
+    return OK;
 }
 extern "C" int32_t GetDisplayVBlankPeriod(uint32_t id, uint64_t &period)
 { DEVICE_LOCK(id); period = Period(); return OK; }
@@ -1118,7 +1543,12 @@ extern "C" int32_t RegDisplayVBlankCallback(uint32_t id, VBlankCallback cb, void
     return OK;
 }
 extern "C" int32_t SetDisplayVsyncEnabled(uint32_t id, bool enabled)
-{ DEVICE_LOCK(id); std::lock_guard<std::mutex> state(vsyncMutex); vsyncEnabled = enabled; return OK; }
+{
+    DEVICE_LOCK(id);
+    { std::lock_guard<std::mutex> state(vsyncMutex); vsyncEnabled = enabled; }
+    if (enabled) vsyncCv.notify_one();
+    return OK;
+}
 extern "C" int32_t SetDisplayClientBuffer(uint32_t id, const BufferHandle &buffer, int32_t fence)
 { OwnedFence acquire(fence); DEVICE_LOCK(id); return Linear(buffer) ? client.Set(buffer, acquire) : UNSUPPORTED; }
 extern "C" int32_t SetDisplayClientCrop(uint32_t id, const IRect &rect)

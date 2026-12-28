@@ -1,0 +1,91 @@
+{
+  "path": "/system/lib64/librelational_store_crypt.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "53e260dd68cf16558177b79fce2fb209738a200ae3620e9c471637fc91f53428",
+  "output_sha256": "212f498b5c925b56d9f85d5903588705b5d247ff0296d35a446bfd2c22cd8f7e",
+  "changes": [
+    {
+      "offset": 3615,
+      "before": "6c696268756b7373646b2e7a2e736f00",
+      "after": "6c696264626b6579732e736f00000000"
+    },
+    {
+      "offset": 3171,
+      "before": "486b7347656e657261746552616e646f6d00",
+      "after": "536b7347656e657261746552616e646f6d00"
+    },
+    {
+      "offset": 3074,
+      "before": "486b7347656e65726174654b657900",
+      "after": "536b7347656e65726174654b657900"
+    },
+    {
+      "offset": 3089,
+      "before": "486b734b6579457869737400",
+      "after": "536b734b6579457869737400"
+    },
+    {
+      "offset": 3004,
+      "before": "486b73496e697400",
+      "after": "536b73496e697400"
+    },
+    {
+      "offset": 2928,
+      "before": "486b7355706461746500",
+      "after": "536b7355706461746500"
+    },
+    {
+      "offset": 2994,
+      "before": "486b7346696e69736800",
+      "after": "536b7346696e69736800"
+    },
+    {
+      "offset": 2919,
+      "before": "486b7341626f727400",
+      "after": "536b7341626f727400"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "unique_str",
+      "old_offset": 3615,
+      "new_offset": 3615
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 3171,
+      "new_offset": 3171
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 3074,
+      "new_offset": 3074
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 3089,
+      "new_offset": 3089
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 3004,
+      "new_offset": 3004
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 2928,
+      "new_offset": 2928
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 2994,
+      "new_offset": 2994
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 2919,
+      "new_offset": 2919
+    }
+  ],
+  "device_validated": false
+}

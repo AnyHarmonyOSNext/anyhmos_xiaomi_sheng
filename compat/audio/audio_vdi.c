@@ -150,15 +150,29 @@ static int render_frame(struct IAudioRenderVdi *self,const int8_t *data,uint32_t
         if (input>max_input) input=max_input;
         const unsigned char *p=(const unsigned char *)data+*written;
         unsigned output=input;
-        const void *payload=p;
         if (sample_bytes==4) {
             output=input/2;
             for (unsigned i=0;i<output/2;i++) {
                 /* Signed little-endian S32 -> S16, preserving the high bits. */
                 pcm[2*i]=p[4*i+2]; pcm[2*i+1]=p[4*i+3];
             }
-            payload=pcm;
+        } else {
+            memcpy(pcm,p,output);
         }
+        if (r->muted || r->volume<=0.0001f) {
+            memset(pcm,0,output);
+        } else if (r->volume<0.9999f) {
+            float gain=r->volume;
+            for (unsigned i=0;i<output;i+=2) {
+                int16_t v=(int16_t)((unsigned)pcm[i]|((unsigned)pcm[i+1]<<8));
+                int32_t s=(int32_t)((float)v*gain);
+                if (s>32767) s=32767;
+                else if (s<-32768) s=-32768;
+                pcm[i]=(unsigned char)((uint16_t)(int16_t)s & 0xffu);
+                pcm[i+1]=(unsigned char)(((uint16_t)(int16_t)s >> 8) & 0xffu);
+            }
+        }
+        const void *payload=pcm;
         r->write_calls++;
         if (r->write_calls==1 || r->write_calls==2 || r->write_calls==8 || r->write_calls==32) {
             unsigned peak=0,nonzero=0;

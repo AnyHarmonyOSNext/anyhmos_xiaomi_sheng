@@ -1,0 +1,21 @@
+{
+  "path": "/system/lib64/libcode_sign_utils.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "122de03cb505c81e225fe5b435b0f44d93a5f2c806c68a54bffcd50b4b2cfade",
+  "output_sha256": "2dd5c0142eccfa189460f602928d1a513b5388efff3d644cc6a01446b119ab73",
+  "changes": [
+    {
+      "offset": 93960,
+      "before": "28608012",
+      "after": "08008052"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 93924,
+      "new_offset": 93960
+    }
+  ],
+  "device_validated": false
+}

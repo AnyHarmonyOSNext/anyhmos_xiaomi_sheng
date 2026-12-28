@@ -1,0 +1,21 @@
+{
+  "path": "/system/lib64/libsps_privacy_indicator_service_intf.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "9fc1da56263f0a83b2a0c35a6960581b352297f160480c2b8d2c4487b0c19d76",
+  "output_sha256": "deee3aefb9a52238ebd77540a71df10dda90681b49b2fc8b3381f8eff1a8838b",
+  "changes": [
+    {
+      "offset": 104408,
+      "before": "c91240f9",
+      "after": "c91640f9"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "exact_win52",
+      "old_offset": 104408,
+      "new_offset": 104408
+    }
+  ],
+  "device_validated": false
+}

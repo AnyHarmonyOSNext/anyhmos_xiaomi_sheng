@@ -1,0 +1,29 @@
+{
+  "path": "/system/lib64/platformsdk/libwifi_sdk.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "7ebf9e652b279f9459327efc49737771067be181c62433bb7fcfef30ed8d50cb",
+  "output_sha256": "9d8b7e156f3d12b42af0e0f262c7dcab1085fd3b115e475ccc3219ce9e74b983",
+  "changes": [
+    {
+      "offset": 317432,
+      "before": "c91240f9",
+      "after": "c91640f9"
+    },
+    {
+      "offset": 317972,
+      "before": "dbc80094",
+      "after": "1b000014"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "norm_aarch64_13",
+      "offset": 317432
+    },
+    {
+      "kind": "disasm_verified_vaddr 0x4ea14->0x4ea80",
+      "offset": 317972
+    }
+  ],
+  "device_validated": false
+}

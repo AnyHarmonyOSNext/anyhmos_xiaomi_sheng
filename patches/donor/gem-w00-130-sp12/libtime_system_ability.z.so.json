@@ -1,0 +1,41 @@
+{
+  "path": "/system/lib64/libtime_system_ability.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "872600cc6274268753c0a879d1f3a168143d302b6b3ff04c6360ee4d0d50d0ad",
+  "output_sha256": "c8d1cbb16aa8ad69f741ec93ca7d711a368997ac73e84c7e5cb5b8577506fd0b",
+  "changes": [
+    {
+      "offset": 228740,
+      "before": "80018052",
+      "after": "00008012"
+    },
+    {
+      "offset": 228744,
+      "before": "01008152",
+      "after": "607a34b8"
+    },
+    {
+      "offset": 228748,
+      "before": "03000014",
+      "after": "3a000014"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 228744,
+      "new_offset": 228740
+    },
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 228748,
+      "new_offset": 228744
+    },
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 228752,
+      "new_offset": 228748
+    }
+  ],
+  "device_validated": false
+}

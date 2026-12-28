@@ -10,6 +10,7 @@
 
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/hashtable.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/rwlock.h>
@@ -22,7 +23,275 @@
 DEFINE_RWLOCK(token_rwlock);
 #define ACCESS_TOKEN_UID KUIDT_INIT(3020)
 #define MAX_NODE_NUM 500
+#define MAX_EXT_TABLE_NUM 2048
 #define UINT32_T_BITS 32
+
+struct hmos_userid_node {
+	pid_t tgid;
+	u32 user_id;
+	struct hlist_node link;
+};
+
+struct hmos_ref_node {
+	u32 key;
+	u32 refcnt;
+	struct hlist_node link;
+};
+
+struct hmos_spm_entry_node {
+	u32 key;
+	u8 data[216];
+	struct hlist_node link;
+};
+
+static DEFINE_HASHTABLE(g_userid_table, 8);
+static DEFINE_HASHTABLE(g_uid_ref_table, 8);
+static DEFINE_HASHTABLE(g_tok_ref_table, 8);
+static DEFINE_HASHTABLE(g_spm_entry_table, 8);
+static unsigned int g_userid_count, g_uid_ref_count, g_tok_ref_count;
+static DEFINE_RWLOCK(g_ext_lock);
+
+static int ext_set_userid(u32 user_id)
+{
+	struct hmos_userid_node *n, *fresh = NULL;
+	pid_t tgid = task_tgid_nr(current);
+	unsigned long flags;
+	int ret = 0;
+
+	write_lock_irqsave(&g_ext_lock, flags);
+	hash_for_each_possible(g_userid_table, n, link, (unsigned long)tgid) {
+		if (n->tgid == tgid) {
+			n->user_id = user_id;
+			write_unlock_irqrestore(&g_ext_lock, flags);
+			return 0;
+		}
+	}
+	if (g_userid_count >= MAX_EXT_TABLE_NUM) {
+		write_unlock_irqrestore(&g_ext_lock, flags);
+		return -ENOSPC;
+	}
+	write_unlock_irqrestore(&g_ext_lock, flags);
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+
+	write_lock_irqsave(&g_ext_lock, flags);
+	hash_for_each_possible(g_userid_table, n, link, (unsigned long)tgid) {
+		if (n->tgid == tgid) {
+			n->user_id = user_id;
+			write_unlock_irqrestore(&g_ext_lock, flags);
+			kfree(fresh);
+			return 0;
+		}
+	}
+	if (g_userid_count >= MAX_EXT_TABLE_NUM) {
+		ret = -ENOSPC;
+		write_unlock_irqrestore(&g_ext_lock, flags);
+		kfree(fresh);
+		return ret;
+	}
+	fresh->tgid = tgid;
+	fresh->user_id = user_id;
+	hash_add(g_userid_table, &fresh->link, (unsigned long)tgid);
+	g_userid_count++;
+	write_unlock_irqrestore(&g_ext_lock, flags);
+	return 0;
+}
+
+static u32 ext_get_userid(void)
+{
+	struct hmos_userid_node *n;
+	pid_t tgid = task_tgid_nr(current);
+	unsigned long flags;
+	u32 val = 0;
+
+	read_lock_irqsave(&g_ext_lock, flags);
+	hash_for_each_possible(g_userid_table, n, link, (unsigned long)tgid) {
+		if (n->tgid == tgid) {
+			val = n->user_id;
+			break;
+		}
+	}
+	read_unlock_irqrestore(&g_ext_lock, flags);
+	return val;
+}
+
+static int ext_update_ref(struct hlist_head *tbl, unsigned int *cnt,
+			  u32 key, int delta, u32 *out_ref)
+{
+	struct hmos_ref_node *n, *fresh = NULL;
+	unsigned long flags;
+	struct hlist_head *head = &tbl[hash_min((unsigned long)key, 8)];
+
+	write_lock_irqsave(&g_ext_lock, flags);
+	hlist_for_each_entry(n, head, link) {
+		if (n->key == key) {
+			if (delta > 0)
+				n->refcnt += (u32)delta;
+			else if (n->refcnt > (u32)(-delta))
+				n->refcnt -= (u32)(-delta);
+			else
+				n->refcnt = 0;
+			if (out_ref)
+				*out_ref = n->refcnt;
+			write_unlock_irqrestore(&g_ext_lock, flags);
+			return 0;
+		}
+	}
+	if (delta <= 0) {
+		if (out_ref)
+			*out_ref = 0;
+		write_unlock_irqrestore(&g_ext_lock, flags);
+		return 0;
+	}
+	if (*cnt >= MAX_EXT_TABLE_NUM) {
+		write_unlock_irqrestore(&g_ext_lock, flags);
+		return -ENOSPC;
+	}
+	write_unlock_irqrestore(&g_ext_lock, flags);
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return -ENOMEM;
+
+	write_lock_irqsave(&g_ext_lock, flags);
+	hlist_for_each_entry(n, head, link) {
+		if (n->key == key) {
+			n->refcnt += (u32)delta;
+			if (out_ref)
+				*out_ref = n->refcnt;
+			write_unlock_irqrestore(&g_ext_lock, flags);
+			kfree(fresh);
+			return 0;
+		}
+	}
+	if (*cnt >= MAX_EXT_TABLE_NUM) {
+		write_unlock_irqrestore(&g_ext_lock, flags);
+		kfree(fresh);
+		return -ENOSPC;
+	}
+	fresh->key = key;
+	fresh->refcnt = (u32)delta;
+	hlist_add_head(&fresh->link, head);
+	(*cnt)++;
+	if (out_ref)
+		*out_ref = fresh->refcnt;
+	write_unlock_irqrestore(&g_ext_lock, flags);
+	return 0;
+}
+
+static u32 ext_get_ref(struct hlist_head *tbl, u32 key)
+{
+	struct hmos_ref_node *n;
+	unsigned long flags;
+	u32 val = 0;
+	struct hlist_head *head = &tbl[hash_min((unsigned long)key, 8)];
+
+	read_lock_irqsave(&g_ext_lock, flags);
+	hlist_for_each_entry(n, head, link) {
+		if (n->key == key) {
+			val = n->refcnt;
+			break;
+		}
+	}
+	read_unlock_irqrestore(&g_ext_lock, flags);
+	return val;
+}
+
+static long access_tokenid_ext_ioctl(unsigned int cmd, void __user *uarg)
+{
+	switch (cmd) {
+	case ACCESS_TOKENID_GET_PARENT_TOKENID: {
+		u64 out[2] = { ace5_task_token(current, false), 0 };
+		return copy_to_user(uarg, out, sizeof(out)) ? -EFAULT : 0;
+	}
+	case ACCESS_TOKENID_SET_USER_ID: {
+		u32 uid = 0;
+		if (copy_from_user(&uid, uarg, sizeof(uid)))
+			return -EFAULT;
+		return ext_set_userid(uid);
+	}
+	case ACCESS_TOKENID_GET_USER_ID: {
+		u32 uid = ext_get_userid();
+		return copy_to_user(uarg, &uid, sizeof(uid)) ? -EFAULT : 0;
+	}
+	case ACCESS_TOKENID_SPM_ADD_ENTRIES:
+	case ACCESS_TOKENID_SPM_SET_ENTRIES: {
+		u64 hdr[2] = { 0 };
+		if (copy_from_user(hdr, uarg, 8))
+			return -EFAULT;
+		return 0;
+	}
+	case ACCESS_TOKENID_SPM_GET_ENTRY: {
+		struct hmos_spm_entry_node *n;
+		u8 buf[216];
+		u32 key = 0;
+		unsigned long flags;
+
+		memset(buf, 0, sizeof(buf));
+		if (copy_from_user(&key, uarg, sizeof(key)))
+			return -EFAULT;
+		read_lock_irqsave(&g_ext_lock, flags);
+		hash_for_each_possible(g_spm_entry_table, n, link, (unsigned long)key) {
+			if (n->key == key) {
+				memcpy(buf, n->data, sizeof(buf));
+				break;
+			}
+		}
+		read_unlock_irqrestore(&g_ext_lock, flags);
+		return copy_to_user(uarg, buf, sizeof(buf)) ? -EFAULT : 0;
+	}
+	case ACCESS_TOKENID_SPM_INC_UID_REF: {
+		u32 uid = 0;
+		if (copy_from_user(&uid, uarg, sizeof(uid)))
+			return -EFAULT;
+		return ext_update_ref(g_uid_ref_table, &g_uid_ref_count, uid, 1, NULL);
+	}
+	case ACCESS_TOKENID_SPM_UPD_UID_REF: {
+		u32 req[3] = { 0 };
+		int delta;
+		if (copy_from_user(req, uarg, sizeof(req)))
+			return -EFAULT;
+		delta = (req[0] == 1) ? 1 : -1;
+		return ext_update_ref(g_uid_ref_table, &g_uid_ref_count, req[1], delta, NULL);
+	}
+	case ACCESS_TOKENID_SPM_GET_UID_REF: {
+		u32 out[4] = { 0 };
+		if (copy_from_user(&out[0], uarg, sizeof(out[0])))
+			return -EFAULT;
+		out[1] = ext_get_ref(g_uid_ref_table, out[0]);
+		return copy_to_user(uarg, out, sizeof(out)) ? -EFAULT : 0;
+	}
+	case ACCESS_TOKENID_SPM_UPD_TOK_REF: {
+		u32 req[3] = { 0 };
+		int delta;
+		if (copy_from_user(req, uarg, sizeof(req)))
+			return -EFAULT;
+		delta = (req[0] == 1) ? 1 : -1;
+		return ext_update_ref(g_tok_ref_table, &g_tok_ref_count, req[1], delta, NULL);
+	}
+	case ACCESS_TOKENID_SPM_GET_TOK_REF: {
+		u32 out[4] = { 0 };
+		if (copy_from_user(&out[0], uarg, sizeof(out[0])))
+			return -EFAULT;
+		out[1] = ext_get_ref(g_tok_ref_table, out[0]);
+		return copy_to_user(uarg, out, sizeof(out)) ? -EFAULT : 0;
+	}
+	case ACCESS_TOKENID_SPM_CLR_SPAWN_REF: {
+		u32 spawn_id = 0;
+		if (copy_from_user(&spawn_id, uarg, sizeof(spawn_id)))
+			return -EFAULT;
+		return 0;
+	}
+	case ACCESS_TOKENID_SPM_GET_VERSION: {
+		u32 ver = 1;
+		return copy_to_user(uarg, &ver, sizeof(ver)) ? -EFAULT : 0;
+	}
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
 
 static struct kmem_cache *g_cache = NULL;
 static struct token_perm_node *g_token_perm_root = NULL;
@@ -327,6 +596,10 @@ static long access_tokenid_ioctl(struct file *file, unsigned int cmd,
 {
 	void __user *uarg = (void __user *)arg;
 
+	/* Suppress harmless musl/stdio tty probes (TIOCGWINSZ / TCGETS). */
+	if (cmd == 0x5413U || cmd == 0x5401U)
+		return -ENOTTY;
+
 	if (uarg == NULL) {
 		pr_err("%s: invalid user uarg\n", __func__);
 		return -EINVAL;
@@ -358,8 +631,11 @@ static long access_tokenid_ioctl(struct file *file, unsigned int cmd,
 			ret = access_tokenid_set_permission(file, uarg);
 			break;
 		default:
-			pr_err("%s: access tokenid cmd error, cmd:%u\n", __func__, cmd);
-			ret = -EOPNOTSUPP;
+			ret = access_tokenid_ext_ioctl(cmd, uarg);
+			if (ret == -ENOIOCTLCMD) {
+				pr_err("%s: access tokenid cmd error, cmd:%u\n", __func__, cmd);
+				ret = -EOPNOTSUPP;
+			}
 	}
 
 	return ret;
@@ -400,12 +676,22 @@ int ace5_token_device_init(void)
 
 void ace5_token_device_exit(void)
 {
+	struct hmos_userid_node *un;
+	struct hmos_ref_node *rn;
+	struct hmos_spm_entry_node *sn;
+	struct hlist_node *tmp;
+	int bkt;
+
 	misc_deregister(&access_tokenid_device);
 	while (g_token_perm_root) {
 		struct token_perm_node *node = remove_node_by_token(&g_token_perm_root, g_token_perm_root->perm_data.token);
 		kmem_cache_free(g_cache, node);
 	}
 	kmem_cache_destroy(g_cache);
+	hash_for_each_safe(g_userid_table, bkt, tmp, un, link) { hash_del(&un->link); kfree(un); }
+	hash_for_each_safe(g_uid_ref_table, bkt, tmp, rn, link) { hash_del(&rn->link); kfree(rn); }
+	hash_for_each_safe(g_tok_ref_table, bkt, tmp, rn, link) { hash_del(&rn->link); kfree(rn); }
+	hash_for_each_safe(g_spm_entry_table, bkt, tmp, sn, link) { hash_del(&sn->link); kfree(sn); }
 }
 
 /* module entry points */

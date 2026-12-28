@@ -1,0 +1,31 @@
+{
+  "path": "/system/lib64/platformsdk/libcli_tool_client.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "2f612dc678401ba128c7908b5635a39b63bd54f7d592390f2d4a1408e1d29ea2",
+  "output_sha256": "5c7d869ec873742b621d7fb2a18259fd6aee37a8f501ab404492be0a72faad28",
+  "changes": [
+    {
+      "offset": 164904,
+      "before": "08008552",
+      "after": "08209c52"
+    },
+    {
+      "offset": 164916,
+      "before": "68cdbd72",
+      "after": "a8bea072"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 142788,
+      "new_offset": 164904
+    },
+    {
+      "kind": "norm_aarch64_13",
+      "old_offset": 142800,
+      "new_offset": 164916
+    }
+  ],
+  "device_validated": false
+}

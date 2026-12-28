@@ -83,8 +83,27 @@ def main():
          args.begetutil, "-o", output / "sensor_hdi_publisher"])
     run([cc, *common, "-std=c11", SOURCE / "native_sensorspd_launcher.c",
          linker, "-o", output / "native_sensorspd_launcher"])
+
+    # 原生 Motion HDI v1.1（供 SA 2901 libmotion_service.z.so 实现自动旋转）
+    motion_flags = [*common, "-std=c++17", "-g", "-fPIC", "-fvisibility=hidden", "-fno-rtti",
+                    "-fno-exceptions", "-nostdlib++",
+                    "-mbranch-protection=pac-ret", "-fstack-protector-strong",
+                    "-include", ROOT / "compat/platform/platform_cpp_config.h",
+                    *["-I" + str(path) for path in (
+                        SOURCE, args.public_headers, args.ipc_headers,
+                        args.registry_headers, args.hdf / "hdi", args.hdf / "hdi/base",
+                        args.hdf / "core", args.hdf / "utils", args.hdf / "osal/uhdf",
+                        args.hdf / "ipc",
+                    )]]
+    run([cxx, *motion_flags, "-Wl,--no-undefined", "-Wl,-z,relro,-z,now", linker,
+         "-Wl,-rpath,/system/lib64:/system/lib64/chipset-sdk:/system/lib64/chipset-sdk-sp:/system/lib64/platformsdk",
+         SOURCE / "motion_hdi_publisher.cpp", archive,
+         args.donor_libs / "libhdi.z.so", args.donor_libs / "libhdi_base.z.so",
+         *base_libs, *system_libs, "-o", output / "motion_hdi_publisher"])
+
     for name in ("libssc_backend.a", "libssc_backend.so", service.name,
-                 "sensor_hdi_publisher", "native_sensorspd_launcher"):
+                 "sensor_hdi_publisher", "motion_hdi_publisher",
+                 "native_sensorspd_launcher"):
         artifact = output / name
         print(hashlib.sha256(artifact.read_bytes()).hexdigest(), artifact)
 
