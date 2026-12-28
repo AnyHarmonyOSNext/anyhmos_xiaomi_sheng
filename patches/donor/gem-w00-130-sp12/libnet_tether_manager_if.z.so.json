@@ -1,0 +1,21 @@
+{
+  "path": "/system/lib64/platformsdk/libnet_tether_manager_if.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "74b6cdfaf3ca4d5b01c99340f00f77ba45e7c5d511da5c28038ab504643dd1b6",
+  "output_sha256": "3e5f96b7fa60385e8ea4a8d7dd4eb3590c7c61e4543462103701efedb395f8fe",
+  "changes": [
+    {
+      "offset": 29480,
+      "before": "e91240f9",
+      "after": "e91640f9"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "exact_win52",
+      "old_offset": 29480,
+      "new_offset": 29480
+    }
+  ],
+  "device_validated": false
+}

@@ -1,0 +1,71 @@
+{
+  "path": "/system/lib64/libdistributeddatasvcfwk.z.so",
+  "donor": "GEM-LGRP3-CHN 207.0.0.130(SP12)",
+  "input_sha256": "a001eadbb090e160c0ab415608e2987b0c5a251aa05fc83dc4187e43b1272a8a",
+  "output_sha256": "1b849358f83fc0098dd3493ed66d9384ec18b4df03da58c2e125818570703e07",
+  "changes": [
+    {
+      "offset": 103090,
+      "before": "6c696268756b7373646b2e7a2e736f00",
+      "after": "6c696264626b6579732e736f00000000"
+    },
+    {
+      "offset": 58569,
+      "before": "486b7347656e657261746552616e646f6d00",
+      "after": "446b7347656e657261746552616e646f6d00"
+    },
+    {
+      "offset": 58654,
+      "before": "486b7347656e65726174654b657900",
+      "after": "446b7347656e65726174654b657900"
+    },
+    {
+      "offset": 58669,
+      "before": "486b734b6579457869737400",
+      "after": "446b734b6579457869737400"
+    },
+    {
+      "offset": 58681,
+      "before": "486b73456e637279707400",
+      "after": "446b73456e637279707400"
+    },
+    {
+      "offset": 58692,
+      "before": "486b734465637279707400",
+      "after": "446b734465637279707400"
+    }
+  ],
+  "relocation_evidence": [
+    {
+      "kind": "unique_str",
+      "old_offset": 101861,
+      "new_offset": 103090
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 58185,
+      "new_offset": 58569
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 58270,
+      "new_offset": 58654
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 58285,
+      "new_offset": 58669
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 58297,
+      "new_offset": 58681
+    },
+    {
+      "kind": "unique_str",
+      "old_offset": 58308,
+      "new_offset": 58692
+    }
+  ],
+  "device_validated": false
+}

@@ -126,10 +126,27 @@ def commands(out, default_display_route=0):
         '-o',str(out/'native_display_wake')]
     add('display-mode','native_refresh_rate',['compat/display/native_refresh_rate.cpp'],
         ['-Os'],cpp_runtime,[],True)
+    result['touch-core-c']=[clang,*cflags,'-std=c11','-I'+str(ROOT/'compat/touch'),
+        '-c',str(ROOT/'compat/touch/NvtTouchCore.c'),'-o',str(out/'NvtTouchCore.o')]
     add('touch','sheng_thp_bridge',
-        ['compat/touch/bridge.cpp','compat/touch/nvt_touch_core.cpp','compat/touch/nvt_finger_filter.cpp'],
-        ['-std=c++20','-fexceptions'],cpp_runtime,[ROOT/'compat/touch'],True)
+        ['compat/touch/bridge.cpp'],
+        ['-std=c++20','-fexceptions'],[str(out/'NvtTouchCore.o'),*cpp_runtime],[ROOT/'compat/touch'],True)
     add('touch-launcher','native_thp_launcher',['compat/touch/launcher.c'])
+    add('input-dispatch','native_input_dispatch',['compat/services/native_input_dispatch.c'],[],['-ldl'])
+    add('codec-omx','libOMX_Core.z.so',
+        ['compat/codec/opd2404_omx_core.cpp','compat/codec/opd2404_v4l2_component.cpp'],
+        ['-shared','-fPIC','-Wl,-soname,libOMX_Core.z.so'],
+        [*cpp_runtime,'-ldl','-pthread','-Wl,--allow-shlib-undefined'],
+        [ROOT/'compat/codec'],True)
+    add('tee-unavailable','tee_unavailable',['compat/security/tee_unavailable.c'],
+        ['-std=gnu11','-O2','-pthread'],['-pthread'])
+    add('dcm-sw','libdcm_sw.so',['compat/security/dcm_sw_shim.c'],
+        ['-std=gnu11','-shared','-fPIC','-Wl,-soname,libdcm_sw.so'],
+        ['-ldl','-pthread'])
+    add('huks-hdi-sw','libhuks_hdi_service_1.2.z.so',['compat/security/huks_hdi_service_sw.c'],
+        ['-std=gnu11','-shared','-fPIC','-Wl,-soname,libhuks_hdi_service_1.2.z.so'],
+        ['-ldl','-pthread','-Wl,--allow-shlib-undefined'],
+        [UPSTREAM/'security_huks/interfaces/inner_api/huks_standard/main/include'])
 
     audio=ROOT/'compat/audio'
     add('audio-vdi','libsheng_audio_vdi.so',['compat/audio/audio_vdi.c','compat/audio/pal_client.c'],
@@ -247,6 +264,8 @@ def main():
     targets=list(dict.fromkeys(args.targets))
     if 'bluetooth-current' in targets and 'bluetooth-current-c' not in targets:
         targets.insert(targets.index('bluetooth-current'),'bluetooth-current-c')
+    if 'touch' in targets and 'touch-core-c' not in targets:
+        targets.insert(targets.index('touch'),'touch-core-c')
     if args.dry_run:
         print(json.dumps({name:plan[name] for name in targets},indent=2));return
     out.mkdir(parents=True,exist_ok=True)
