@@ -54,6 +54,7 @@ static char history[CAP];
 static size_t used, serial_pos, disk_bytes, history_head;
 static int logfd=-1,kmsg=-1,serialfd=-1,watchfd=-1,consolefd=-1;
 static char logpath[256], suffix[3]="_a";
+static const char hmos_lp_suffix[3]="_a";
 static int slot_known,trace_requested,ipc_requested,ipc_stage=-1,ipc_resultfd=-1;
 static pid_t ipc_pid;
 static pid_t ipc_test_pid;
@@ -65,10 +66,9 @@ static long trace_last_nr;
 static int trace_pending_kmsg,trace_kmsg_fd=-1;
 static int trace_hmos,trace_pending_enforce,trace_enforce_fd=-1;
 static int hilogfd=-1;
+static int hisyseventfd=-1;
+static int hisysevent_fastfd=-1;
 static int trace_syscalls=1;
-#ifdef __aarch64__
-static int trace_msync_count;
-#endif
 static void allwrite(int fd,const void *buf,size_t n) {
     const char *p=buf;
     while(n) { ssize_t z=write(fd,p,n); if(z<0&&errno==EINTR)continue; if(z<=0)break; p+=z;n-=z; }
@@ -121,7 +121,17 @@ static void dump(const char *p) {char b[16384];ssize_t n=readfile(p,b,sizeof(b))
 static void makedir(const char *p) {if(mkdir(p,0755)<0&&errno!=EEXIST)note("mkdir %s: %s",p,strerror(errno));}
 static void drain(void) {
     char b[8192];if(kmsg<0)return;
-    for(int i=0;i<32;i++) {ssize_t n=read(kmsg,b,sizeof(b));if(n>0)emit(b,(size_t)n);else if(n<0&&errno==EPIPE)continue;else break;}
+    for(int i=0;i<32;i++) {
+        ssize_t n=read(kmsg,b,sizeof(b)-1);
+        if(n>0){
+            if(trace_hmos&&!trace_syscalls){
+                b[n]=0;
+                if(strstr(b,"audit: type=1400")||strstr(b,"kauditd_printk_skb")||strstr(b,"access_tokenid_ioctl"))continue;
+            }
+            emit(b,(size_t)n);
+        }else if(n<0&&errno==EPIPE)continue;
+        else break;
+    }
 }
 static void hilog_tick(void) {
     if(!trace_hmos)return;
@@ -147,6 +157,31 @@ static void hilog_tick(void) {
         body[n-start]=0;note("HILOG packet bytes=%ld header=%s",(long)n,header);emit(body,(size_t)(n-start));emit("\n",1);
     }
 }
+static void sink_dgram_tick(int *fdp,const char *sockpath,const char *label) {
+    if(*fdp<0){
+        if(access("/hmos-root/dev/unix/socket",F_OK)<0)return;
+        if(access(sockpath,F_OK)==0)return;
+        struct sockaddr_un addr={.sun_family=AF_UNIX};
+        snprintf(addr.sun_path,sizeof(addr.sun_path),"%s",sockpath);
+        int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        if(fd<0)return;
+        int size=2*1024*1024;
+        setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
+        if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))<0){close(fd);return;}
+        chmod(sockpath,0666);
+        *fdp=fd;
+        note("%s sink socket ready",label);
+    }
+    char discard[4096];
+    for(int i=0;i<1024;i++){
+        if(recv(*fdp,discard,sizeof(discard),MSG_DONTWAIT)<=0)break;
+    }
+}
+static void hisysevent_tick(void) {
+    if(!trace_hmos)return;
+    sink_dgram_tick(&hisyseventfd,"/hmos-root/dev/unix/socket/hisysevent","HISYSEVENT");
+    sink_dgram_tick(&hisysevent_fastfd,"/hmos-root/dev/unix/socket/hisysevent_fast","HISYSEVENT_FAST");
+}
 static int node_from_sys(const char *sys,const char *dst,mode_t type) {
     char p[512],b[128];unsigned a,c;snprintf(p,sizeof(p),"%s/dev",sys);
     if(readfile(p,b,sizeof(b))<0||sscanf(b,"%u:%u",&a,&c)!=2)return -1;
@@ -166,6 +201,8 @@ static void discover(void) {
     }closedir(d);
 }
 static void persistent(void) {
+    /* 5-OS isolation: never mount or write PixelOS /dev/block/by-name/metadata. */
+    return;
     if(logfd>=0)return;
     char b[128];if(readfile("/dev/block/by-name/metadata",b,sizeof(b))<0)return;
     const char *fs[]={"f2fs","mifs","ext4"};int ok=0;
@@ -192,7 +229,7 @@ static int userdata_is_mounted(const char *device,const char *target) {
 }
 static void runtime_persistent(void) {
     if(logfd>=0||traced_pid<=0||
-       !userdata_is_mounted("/dev/block/by-name/userdata","/hmos-root/data"))return;
+       !userdata_is_mounted("/dev/block/by-name/hmos_data","/hmos-root/data"))return;
     char id[64];if(readfile("/proc/sys/kernel/random/boot_id",id,sizeof(id))<=0)return;
     id[strcspn(id,"\r\n")]=0;
     snprintf(logpath,sizeof(logpath),"/hmos-root/data/local/tmp/probe-%s.log",id);
@@ -314,14 +351,14 @@ static int table_get(const uint8_t *b,size_t ts,struct table *t,size_t at,size_t
 static const char *const logical_parts[]={"system","vendor","sys_prod","vendor_dlkm","preload"};
 static int logical_part_index(const char *name) {
     for(unsigned j=0;j<sizeof(logical_parts)/sizeof(logical_parts[0]);j++){
-        char active[64];snprintf(active,sizeof(active),"%s%s",logical_parts[j],suffix);
+        char active[64];snprintf(active,sizeof(active),"%s%s",logical_parts[j],hmos_lp_suffix);
         if(!strcmp(name,logical_parts[j])||!strcmp(name,active))return (int)j;
     }
     return -1;
 }
 static int logical_source(const char *part,char *path,size_t capacity) {
     struct stat st;
-    snprintf(path,capacity,"/dev/mapper/hmos_%s%s",part,suffix);
+    snprintf(path,capacity,"/dev/mapper/hmos_%s%s",part,hmos_lp_suffix);
     if(stat(path,&st)==0&&S_ISBLK(st.st_mode))return 0;
     snprintf(path,capacity,"/dev/mapper/hmos_%s",part);
     if(stat(path,&st)==0&&S_ISBLK(st.st_mode))return 0;
@@ -333,8 +370,8 @@ static void partitions(const char *superpath,int inspect) {
     for(int copy=0;copy<2;copy++){if(pread(fd,geom,sizeof(geom),4096+copy*4096)!=(ssize_t)sizeof(geom))continue;uint32_t size=u32(geom+4);if(u32(geom)==0x616c4467&&size>=52&&size<=4096&&digest_ok(geom,size,8)){valid=1;break;}}
     if(!valid){note("FAIL LP geometry/checksum");close(fd);return;}
     uint32_t max=u32(geom+40),slots=u32(geom+44);if(max<128||max>1048576||slots<1||slots>8){note("FAIL LP geometry bounds");close(fd);return;}
-    if(!slot_known){note("FAIL active slot unknown; refusing to assume A or map partitions");close(fd);return;}
-    unsigned slot=suffix[1]=='b'?1:0;if(slot>=slots){note("FAIL metadata slot out of range");close(fd);return;}
+    /* 5-OS isolation: hmos_super always stores HarmonyOS in LP slot 0 (_a), even when booted from hardware slot b. */
+    unsigned slot=0;note("5-OS hmos_super forced LP slot=%u (%s) while hardware slot=%s known=%d",slot,hmos_lp_suffix,suffix,slot_known);
     uint8_t *b=malloc(max);if(!b){close(fd);return;}valid=0;uint32_t hs=0,ts=0;
     for(int backup=0;backup<2;backup++){off_t off=12288+(off_t)max*(slot+(backup?slots:0));if(pread(fd,b,max,off)!=(ssize_t)max)continue;hs=u32(b+8);ts=u32(b+44);
         if(u32(b)!=0x414c5030||b[4]!=10||hs<128||hs>max||ts>max-hs)continue;
@@ -368,10 +405,11 @@ static void partitions(const char *superpath,int inspect) {
         char dmname[128];snprintf(dmname,sizeof(dmname),"hmos_%s",name);if(dm_map(dmname,tbl+et.off+first*et.es,n,et.es,st.st_rdev)<0)continue;
         char mp[256],dev[256];snprintf(mp,sizeof(mp),"/hmos/%s",logical_parts[part]);makedir(mp);snprintf(dev,sizeof(dev),"/dev/mapper/%s",dmname);
         int r=mount(dev,mp,"erofs",MS_RDONLY|MS_NOSUID|MS_NODEV,"");note("MOUNT %s -> %s ro result=%d errno=%d %s",dev,mp,r,r<0?errno:0,r<0?strerror(errno):"OK");
-    }if(!found)note("FAIL no populated logical partitions for active slot %s",suffix);
+    }if(!found)note("FAIL no populated logical partitions for active slot %s",hmos_lp_suffix);
     free(b);close(fd);
 }
 static int usb_configured,usb_mode_set;
+static char usb_udc_name[256];
 static void usb_setup(void) {
     if(usb_configured)return;
     /* The first PS5169 probe enables its GPIO, but its initial ID read can
@@ -395,8 +433,47 @@ static void usb_setup(void) {
     makedir("/config/usb_gadget/hmos_probe/functions/acm.usb0");
     if(access("/config/usb_gadget/hmos_probe/functions/acm.usb0/port_num",F_OK)){note("FAIL USB ACM function unavailable");return;}
     if(symlink("/config/usb_gadget/hmos_probe/functions/acm.usb0","/config/usb_gadget/hmos_probe/configs/c.1/acm.usb0")<0&&errno!=EEXIST)note("USB function link: %s",strerror(errno));
-    snprintf(p,sizeof(p),"%s/UDC",g);if(put(p,controller)<0){note("USB bind %s: %s",controller,strerror(errno));return;}usb_configured=1;note("USB ACM bound to %s",controller);
+    snprintf(p,sizeof(p),"%s/UDC",g);if(put(p,controller)<0){note("USB bind %s: %s",controller,strerror(errno));return;}
+    snprintf(usb_udc_name,sizeof(usb_udc_name),"%s",controller);
+    usb_configured=1;note("USB ACM bound to %s",controller);
 #undef ATTR
+}
+static void usb_ensure_peripheral(void) {
+    if(!usb_configured||!usb_udc_name[0]||serialfd>=0)return;
+    static time_t last_recover;
+    static int disc_ticks;
+    struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
+    if(ts.tv_sec-last_recover<3)return;
+    last_recover=ts.tv_sec;
+    disc_ticks+=3;
+    int need_rebind=0;
+    char buf[128];
+    const char *mode="/sys/bus/platform/devices/a600000.ssusb/mode";
+    if(readfile(mode,buf,sizeof(buf))>0&&strncmp(buf,"peripheral",10)!=0){
+        if(put(mode,"peripheral")==0)need_rebind=1;
+    }
+    const char *roles[]={
+        "/sys/class/usb_role/a600000.ssusb-role-switch/role",
+        "/sys/class/usb_role/a600000.dwc3-role-switch/role"
+    };
+    for(unsigned i=0;i<2;i++){
+        if(readfile(roles[i],buf,sizeof(buf))>0&&strncmp(buf,"device",6)!=0){
+            if(put(roles[i],"device")==0)need_rebind=1;
+        }
+    }
+    const char *udc="/config/usb_gadget/hmos_probe/UDC";
+    if(readfile(udc,buf,sizeof(buf))>0){
+        char *p=buf;while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
+        if(!*p)need_rebind=1;
+    }
+    if(need_rebind||disc_ticks>=6){
+        (void)put(udc,"\n");
+        usleep(50000);
+        if(put(udc,usb_udc_name)==0){
+            note("USB ACM re-asserted peripheral + UDC=%s",usb_udc_name);
+        }
+        disc_ticks=0;
+    }
 }
 #include "probe_command_v116.inc"
 static void process_diag(void) {
@@ -426,6 +503,12 @@ static int ipc_nodes(const char *directory) {
             if(!strcmp(name,"access_token_id")){if(chown(path,3020,3020)<0)return -1;}
             else {char alias[512];snprintf(alias,sizeof(alias),"%s/%s",directory,name+5);if(symlink(name,alias)<0&&errno!=EEXIST)return -1;if(stat(alias,&st)<0||st.st_rdev!=makedev(10,minor)){errno=EEXIST;return -1;}}
             note("IPC node %s device=10:%u",path,minor);count++;
+        } else if(sscanf(line,"%u %127s",&minor,name)==2&&(!strcmp(name,"dec")||!strcmp(name,"code_sign")||!strcmp(name,"xpm")||!strcmp(name,"dma_reclaim"))){
+            char path[512];snprintf(path,sizeof(path),"%s/%s",directory,name);
+            if(mknod(path,S_IFCHR|0666,makedev(10,minor))==0||errno==EEXIST){
+                chmod(path,0666);
+                note("HMOS compat node %s device=10:%u",path,minor);
+            }
         }line=strtok_r(NULL,"\n",&save);
     }return count;
 }
@@ -597,7 +680,7 @@ static void ipc_load(void) {
             int values[2]={-1,errno};allwrite(result[1],values,sizeof(values));_exit(125);
         }
 #else
-        char params[64];snprintf(params,sizeof(params),"diagnostic_stage=%d",ipc_stage);
+        char params[96];snprintf(params,sizeof(params),"diagnostic_stage=%d oneway_sender_pid=1",ipc_stage);
 #endif
         int out=open("/dev/kmsg",O_WRONLY|O_CLOEXEC);
         if(out>=0)dprintf(out,"<6>SHENG_IPC user-loader pid=%ld params=%s\n",(long)getpid(),params);
@@ -627,13 +710,14 @@ static void reap_children(void) {
         else note("Child reaped pid=%ld status=%d",(long)done,status);
     }
 }
+static void trace_detach_all(void);
 static void serial_command(char *cmd) {
     if(!strncmp(cmd,"cmd ",4)){
         // An explicit command takes priority over old unsolicited USB replay.
         // Persistent history remains available through the replay command.
         serial_pos=used;command_start(cmd+4);return;
     }
-    char *ipc=strstr(cmd,"ipc");if(ipc){ipc_stage=ipc[3]>='0'&&ipc[3]<='3'?ipc[3]-'0':-1;ipc_requested=1;}if(strstr(cmd,"test-token"))ipc_test_requested=1;if(strstr(cmd,"test-binder"))ipc_test_requested=2;if(strstr(cmd,"replay"))serial_pos=0;if(strstr(cmd,"status"))note("status: pid=%ld traced=%ld held=%d syscalls=%d ipc_child=%ld test_child=%ld; %zu bytes history; persistent=%s",(long)getpid(),(long)traced_pid,trace_held,trace_syscalls,(long)ipc_pid,(long)ipc_test_pid,used,logfd>=0?logpath:"unavailable");if(strstr(cmd,"diag"))process_diag();if(strstr(cmd,"sync")&&logfd>=0)fsync(logfd);if(strstr(cmd,"trace"))trace_requested=1;if(strstr(cmd,"hmos-list"))trace_requested=2;else if(strstr(cmd,"hmos"))trace_requested=3;
+    char *ipc=strstr(cmd,"ipc");if(ipc){ipc_stage=ipc[3]>='0'&&ipc[3]<='3'?ipc[3]-'0':-1;ipc_requested=1;}if(strstr(cmd,"test-token"))ipc_test_requested=1;if(strstr(cmd,"test-binder"))ipc_test_requested=2;if(strstr(cmd,"replay"))serial_pos=0;if(strstr(cmd,"status"))note("status: pid=%ld traced=%ld held=%d syscalls=%d ipc_child=%ld test_child=%ld; %zu bytes history; persistent=%s",(long)getpid(),(long)traced_pid,trace_held,trace_syscalls,(long)ipc_pid,(long)ipc_test_pid,used,logfd>=0?logpath:"unavailable");if(strstr(cmd,"detach"))trace_detach_all();if(strstr(cmd,"diag"))process_diag();if(strstr(cmd,"sync")&&logfd>=0)fsync(logfd);if(strstr(cmd,"trace"))trace_requested=1;if(strstr(cmd,"hmos-list"))trace_requested=2;else if(strstr(cmd,"hmos"))trace_requested=3;
 #if SHENG_IPC_ONEWAY_PID
     if(strstr(cmd,"test-oneway"))ipc_test_requested=3;
 #endif
@@ -701,6 +785,14 @@ static int hmos_root(void) {
     struct {const char *name;unsigned maj,min;} chars[]={{"null",1,3},{"zero",1,5},{"random",1,8},{"urandom",1,9},{"kmsg",1,11},{"tty",5,0},{"console",5,1}};
     for(unsigned i=0;i<sizeof(chars)/sizeof(chars[0]);i++){char p[256];snprintf(p,sizeof(p),"/hmos-root/dev/%s",chars[i].name);mode_t mode=(!strcmp(chars[i].name,"kmsg")||!strcmp(chars[i].name,"console"))?0600:0666;if(mknod(p,S_IFCHR|mode,makedev(chars[i].maj,chars[i].min))<0&&errno!=EEXIST)return -1;if(chmod(p,mode)<0)return -1;}
     if(mkdirs("/hmos-root/dev/block/by-name")<0||mkdirs("/hmos-root/dev/block/mapper")<0||mkdirs("/hmos-root/dev/socket")<0||mkdirs("/hmos-root/dev/unix/socket")<0||mkdirs("/hmos-root/dev/pts")<0)return -1;
+    if(mkdirs("/hmos-root/dev/pids")==0){
+        if(mount("none","/hmos-root/dev/pids","cgroup2",MS_NOSUID|MS_NODEV|MS_NOEXEC,"")==0)
+            note("HMOS cgroup2 mounted at /dev/pids");
+        else if(mount("none","/hmos-root/dev/pids","cgroup",MS_NOSUID|MS_NODEV|MS_NOEXEC,"freezer")==0)
+            note("HMOS cgroup(freezer) mounted at /dev/pids");
+        else
+            note("HMOS /dev/pids cgroup mount skipped: %s",strerror(errno));
+    }
     if(mount("devpts","/hmos-root/dev/pts","devpts",0,"mode=0620,ptmxmode=0666")<0)return -1;
     if(symlink("pts/ptmx","/hmos-root/dev/ptmx")<0&&errno!=EEXIST)return -1;
     /* Mount the whole ext4 userdata partition; no special UUID is required. */
@@ -771,7 +863,44 @@ static void trace_save(struct trace_context *c) {
 static void trace_restore(const struct trace_context *c) {
     traced_pid=c->pid;trace_held=c->held;trace_enter=c->enter;trace_allow_exit=c->allow_exit;trace_syscalls=c->syscalls;trace_pending_kmsg=c->pending_kmsg;trace_kmsg_fd=c->kmsg_fd;trace_pending_enforce=c->pending_enforce;trace_enforce_fd=c->enforce_fd;trace_last_nr=c->last_nr;
 }
+static int trace_detached;
 static int trace_followers_active(void) {for(struct trace_follower *f=trace_followers;f;f=f->next)if(f->state.pid>0&&!f->state.held&&f->state.syscalls)return 1;return 0;}
+static void trace_detach_pid(pid_t pid) {
+    if(pid<=0)return;
+    if(ptrace(PTRACE_DETACH,pid,0,0)==0)return;
+    if(errno==ESRCH&&kill(pid,0)==0){
+        if(ptrace(PTRACE_INTERRUPT,pid,0,0)==0){
+            int st=0;
+            for(int i=0;i<50;i++){
+                pid_t r=waitpid(pid,&st,__WALL|WNOHANG);
+                if(r==pid)break;
+                if(r<0&&errno!=EINTR)break;
+                usleep(1000);
+            }
+            int sig=0;
+            if(WIFSTOPPED(st)){
+                int ws=WSTOPSIG(st);
+                if(ws!=SIGTRAP&&ws!=SIGSTOP)sig=ws;
+            }
+            (void)ptrace(PTRACE_DETACH,pid,0,(void*)(uintptr_t)sig);
+        }
+    }
+}
+static void trace_detach_all(void) {
+    if(traced_pid<=0&&!trace_followers)return;
+    while(trace_followers){
+        struct trace_follower *f=trace_followers;
+        trace_followers=f->next;
+        pid_t p=f->state.pid>0?f->state.pid:f->key;
+        trace_detach_pid(p);
+        free(f);
+    }
+    if(traced_pid>0)trace_detach_pid(traced_pid);
+    traced_pid=0;trace_held=0;trace_syscalls=0;trace_detached=1;
+    (void)setpriority(PRIO_PROCESS,0,0);
+    if(logfd>=0){fsync(logfd);close(logfd);logfd=-1;}
+    note("PTRACE_DETACH_ALL complete; zero-overhead mode; USB ACM + watchdog active");
+}
 static void trace_process(int status) {
     if(WIFEXITED(status)||WIFSIGNALED(status)){note("PTRACED process ended pid=%ld status=%d",(long)traced_pid,status);trace_result=status;traced_pid=0;return;}
     if(!WIFSTOPPED(status))return;
@@ -787,22 +916,15 @@ static void trace_process(int status) {
         struct user_pt_regs regs;struct iovec io={.iov_base=&regs,.iov_len=sizeof(regs)};
         struct __ptrace_syscall_info callinfo;
         if(ptrace(PTRACE_GET_SYSCALL_INFO,traced_pid,(void*)sizeof(callinfo),&callinfo)>0){if(callinfo.op==PTRACE_SYSCALL_INFO_ENTRY)trace_enter=1;else if(callinfo.op==PTRACE_SYSCALL_INFO_EXIT)trace_enter=0;}
-        if(ptrace(PTRACE_GETREGSET,traced_pid,(void*)(uintptr_t)NT_PRSTATUS,&io)==0){long nr=(long)regs.regs[8];char a[512]="",b[256]="";
+        if(ptrace(PTRACE_GETREGSET,traced_pid,(void*)(uintptr_t)NT_PRSTATUS,&io)==0){long nr=(long)regs.regs[8];char a[512]="";
             if(trace_enter){trace_last_nr=nr;trace_pending_kmsg=0;trace_pending_enforce=0;
-                if(nr==SYS_openat){trace_string(regs.regs[1],a,sizeof(a));trace_pending_kmsg=!strcmp(a,"/dev/kmsg");trace_pending_enforce=!strcmp(a,"/sys/fs/selinux/enforce");note("SYSCALL pid=%ld enter openat %s",(long)traced_pid,a);}
-                else if(nr==SYS_execve){trace_string(regs.regs[0],a,sizeof(a));note("SYSCALL pid=%ld enter execve %s",(long)traced_pid,a);}
-                else if(nr==SYS_prctl||nr==SYS_ioctl)note("SYSCALL pid=%ld enter nr=%ld args=%llu,%llu,%llu",(long)traced_pid,nr,(unsigned long long)regs.regs[0],(unsigned long long)regs.regs[1],(unsigned long long)regs.regs[2]);
-                else if(nr==SYS_mount){trace_string(regs.regs[0],a,sizeof(a));trace_string(regs.regs[1],b,sizeof(b));note("SYSCALL enter mount %s -> %s flags=%llu",a,b,(unsigned long long)regs.regs[3]);}
-                else if(nr==SYS_msync&&trace_msync_count++<4)note("SYSCALL msync sample addr=%llu length=%llu flags=%llu",(unsigned long long)regs.regs[0],(unsigned long long)regs.regs[1],(unsigned long long)regs.regs[2]);
-                else if(nr==SYS_clone)note("SYSCALL clone flags=%llu",(unsigned long long)regs.regs[0]);
+                if(nr==SYS_openat){trace_string(regs.regs[1],a,sizeof(a));trace_pending_kmsg=!strcmp(a,"/dev/kmsg");trace_pending_enforce=!strcmp(a,"/sys/fs/selinux/enforce");}
                 else if(nr==SYS_close){if((int)regs.regs[0]==trace_enforce_fd)trace_enforce_fd=-1;if((int)regs.regs[0]==trace_kmsg_fd)trace_kmsg_fd=-1;}
                 else if(nr==SYS_write&&trace_hmos&&(int)regs.regs[0]==trace_enforce_fd){errno=0;long w=ptrace(PTRACE_PEEKDATA,traced_pid,(void*)(uintptr_t)regs.regs[1],0);if(!errno&&((char*)&w)[0]=='1'){((char*)&w)[0]='0';if(ptrace(PTRACE_POKEDATA,traced_pid,(void*)(uintptr_t)regs.regs[1],(void*)w)==0)note("HMOS debug: retaining SELinux permissive during native-init observation");}}
-                else if(nr==SYS_write&&((int)regs.regs[0]==trace_kmsg_fd||regs.regs[0]==1||regs.regs[0]==2)){trace_string(regs.regs[1],a,sizeof(a));size_t len=(size_t)regs.regs[2];if(len<sizeof(a))a[len]=0;note("NATIVE pid=%ld write fd=%llu %s",(long)traced_pid,(unsigned long long)regs.regs[0],a);if(trace_hmos&&strstr(a,"HMOS_CORE_START_DONE")){trace_syscalls=0;note("Native core start command completed; switching PID1 to event/signal tracing; service forks remain traced");}}
+                else if(nr==SYS_write&&((int)regs.regs[0]==trace_kmsg_fd||regs.regs[0]==1||regs.regs[0]==2)){trace_string(regs.regs[1],a,sizeof(a));size_t len=(size_t)regs.regs[2];if(len<sizeof(a))a[len]=0;if(trace_hmos&&strstr(a,"HMOS_CORE_START_DONE")){trace_syscalls=0;note("Native core start command completed; switching PID1 to event/signal tracing; service forks remain traced");}}
                 else if(nr==SYS_reboot&&(trace_hmos||!trace_allow_exit)){trace_string(regs.regs[3],a,sizeof(a));trace_held=1;note("PTRACED HOLD pid=%ld before reboot cmd=%llu reason=%s",(long)traced_pid,(unsigned long long)regs.regs[2],a);return;}
-                else if(nr==SYS_exit_group||nr==SYS_exit){note("SYSCALL pid=%ld enter exit nr=%ld code=%llu",(long)traced_pid,nr,(unsigned long long)regs.regs[0]);}
             }else{
                 long result=(long)regs.regs[0];if(trace_last_nr==SYS_openat&&trace_pending_kmsg&&result>=0)trace_kmsg_fd=(int)result;if(trace_last_nr==SYS_openat&&trace_pending_enforce&&result>=0)trace_enforce_fd=(int)result;
-                if(trace_last_nr==SYS_openat||trace_last_nr==SYS_mount||trace_last_nr==SYS_execve||trace_last_nr==SYS_clone||trace_last_nr==SYS_prctl||trace_last_nr==SYS_ioctl||(result<0&&trace_last_nr!=SYS_msync&&trace_last_nr!=SYS_madvise))note("SYSCALL pid=%ld exit nr=%ld result=%ld",(long)traced_pid,trace_last_nr,result);
             }trace_enter=!trace_enter;
         }else note("PTRACE_GETREGSET failed: %s",strerror(errno));
 #endif
@@ -821,7 +943,7 @@ static void trace_process(int status) {
 }
 static void trace_poll(void) {
     // 有界处理已就绪状态，保留主进程 HOLD 与逐子进程上下文
-    for(unsigned count=0;count<32&&traced_pid>0&&!trace_held;count++) {
+    for(unsigned count=0;count<2048&&traced_pid>0&&!trace_held;count++) {
         int status;pid_t r=waitpid(-1,&status,__WALL|WNOHANG);if(r<=0)return;
         if(command_finish(r,status))continue;
         if(r==traced_pid){trace_process(status);trace_followers_collect();continue;}
@@ -927,7 +1049,10 @@ static void trace_handoff(int kind) {
         pid_t target=getppid();unsigned long options=PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEEXEC|PTRACE_O_TRACEEXIT|PTRACE_O_TRACEFORK;int status;
         if(ptrace(PTRACE_SEIZE,target,0,(void*)options)<0){note("PTRACE_SEIZE PID 1 failed: %s",strerror(errno));allwrite(ready[1],"E",1);close(ready[1]);return;}
         if(ptrace(PTRACE_INTERRUPT,target,0,0)<0||waitpid(target,&status,__WALL)!=target){note("PTRACE_INTERRUPT failed: %s",strerror(errno));allwrite(ready[1],"E",1);close(ready[1]);return;}
-        traced_pid=target;trace_enter=0;note("PTRACE attached PID 1 before handoff");if(logfd>=0)fsync(logfd);allwrite(ready[1],"R",1);close(ready[1]);ptrace(PTRACE_SYSCALL,target,0,0);
+        traced_pid=target;trace_enter=0;
+        if(trace_hmos){trace_syscalls=0;note("PTRACE attached PID 1 before handoff (event/signal mode; no syscall trap overhead)");}
+        else note("PTRACE attached PID 1 before handoff");
+        if(logfd>=0)fsync(logfd);allwrite(ready[1],"R",1);close(ready[1]);ptrace(trace_syscalls?PTRACE_SYSCALL:PTRACE_CONT,target,0,0);
     }
 }
 int main(int argc,char **argv) {
@@ -958,14 +1083,15 @@ int main(int argc,char **argv) {
     note("sheng HMOS probe v121 USB-session recovery payload -- autonomous native startup; vendor read-only; existing isolated data only");
 #endif
     slot_detect();drain();discover();persistent();loadmodules();
-    for(int i=0;i<50;i++){discover();persistent();drain();watchdog();usb_setup();serial_tick();usleep(100000);}
+    put("/sys/class/devfreq/1d84000.ufshc/min_freq","300000000");
+    for(int i=0;i<50;i++){discover();persistent();drain();watchdog();usb_setup();serial_tick();if(access("/dev/block/by-name/hmos_super",F_OK)==0&&access("/dev/block/by-name/hmos_data",F_OK)==0&&(usb_configured||i>=2))break;usleep(50000);}
     char misc[2048];if(readfile("/proc/misc",misc,sizeof(misc))>0){char *save,*p=strtok_r(misc,"\n",&save);while(p){unsigned n;char name[128];if(sscanf(p,"%u %127s",&n,name)==2&&!strcmp(name,"device-mapper"))mknod("/dev/mapper/control",S_IFCHR|0600,makedev(10,n));p=strtok_r(NULL,"\n",&save);}}
-    partitions("/dev/block/by-name/super",0);snapshots();drain();
+    partitions("/dev/block/by-name/hmos_super",0);snapshots();drain();
 #ifdef TRACE_ANDROID
     trace_handoff(0);
 #else
     note("AUTOSTART loading verified IPC module before native init");
     ipc_load();trace_requested=3;
 #endif
-    time_t flush_second=-1;for(;;){drain();watchdog();hilog_tick();serial_tick();command_tick();ipc_test_tick();if(ipc_requested){ipc_requested=0;if(getpid()==1&&!trace_hmos)ipc_load();else note("IPC LOAD rejected after OS handoff");}if(ipc_test_requested){int which=ipc_test_requested;ipc_test_requested=0;if(getpid()==1&&!trace_hmos)ipc_test(which);else note("IPC contracts only run before native OS handoff");}if(trace_requested&&getpid()==1&&ipc_pid==0&&ipc_test_pid==0&&command_pid==0){int kind=trace_requested-1;trace_requested=0;trace_handoff(kind);}if(traced_pid>0)trace_poll();else reap_children();struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);if(ts.tv_sec!=flush_second){flush_second=ts.tv_sec;runtime_persistent();if(traced_pid<=0){discover();persistent();usb_setup();}if(logfd>=0)fsync(logfd);}struct pollfd p={.fd=kmsg,.events=POLLIN};struct timespec delay={.tv_nsec=traced_pid>0&&!trace_held&&(trace_syscalls||trace_followers_active())?100000:5000000};ppoll(&p,1,&delay,NULL);}
+    time_t flush_second=-1,last_fsync=0;for(;;){drain();watchdog();hilog_tick();hisysevent_tick();serial_tick();command_tick();ipc_test_tick();if(ipc_requested){ipc_requested=0;if(getpid()==1&&!trace_hmos)ipc_load();else note("IPC LOAD rejected after OS handoff");}if(ipc_test_requested){int which=ipc_test_requested;ipc_test_requested=0;if(getpid()==1&&!trace_hmos)ipc_test(which);else note("IPC contracts only run before native OS handoff");}if(trace_requested&&getpid()==1&&ipc_pid==0&&ipc_test_pid==0&&command_pid==0){int kind=trace_requested-1;trace_requested=0;trace_handoff(kind);}if(traced_pid>0)trace_poll();else reap_children();struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);if(ts.tv_sec!=flush_second){flush_second=ts.tv_sec;if(trace_hmos&&!trace_detached&&traced_pid>0&&access("/hmos-root/data/local/tmp/sheng-probe-detach",F_OK)==0){unlink("/hmos-root/data/local/tmp/sheng-probe-detach");trace_detach_all();}if(!trace_detached)runtime_persistent();if(!trace_hmos&&traced_pid<=0){discover();persistent();usb_setup();}if(usb_configured&&serialfd<0)usb_ensure_peripheral();if(logfd>=0&&(trace_syscalls||ts.tv_sec-last_fsync>=30)){fsync(logfd);last_fsync=ts.tv_sec;}}struct pollfd p={.fd=kmsg,.events=POLLIN};struct timespec delay={.tv_nsec=traced_pid>0&&!trace_held&&(trace_syscalls||trace_followers_active())?100000:5000000};ppoll(&p,1,&delay,NULL);}
 }

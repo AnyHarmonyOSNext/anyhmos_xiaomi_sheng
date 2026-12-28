@@ -16,6 +16,7 @@ module_param(diagnostic_stage, int, 0400);
 #include <linux/tracepoint.h>
 #include <trace/hooks/sched.h>
 #include "ace5_tokens.h"
+#include "hmos_compat_devs.h"
 
 struct token_pair { u64 token, first; };
 struct token_entry {
@@ -209,7 +210,8 @@ static int __init ace5_init(void)
         unregister_hooks(ARRAY_SIZE(hooks));
         goto fail;
     }
-    pr_info("ACE5_TOKEN: real token device and isolated Harmony Binder driver registered\n");
+    hmos_compat_devs_init();
+    pr_info("ACE5_TOKEN: real token device, HarmonyOS 7 compat devs, and isolated Harmony Binder driver registered\n");
     return 0;
 fail:
     clear_table(tasks);
