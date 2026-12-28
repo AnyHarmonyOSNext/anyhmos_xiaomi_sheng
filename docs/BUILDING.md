@@ -17,6 +17,8 @@ Within the prepared `super`, only `vendor_dlkm` remains stock Xiaomi. Boot image
 
 ## 构建入口 / Build entry points
 
+完整的 **HarmonyOS 7 (`GEM-W00 7.0.0.130(SP12)`) + 5-OS ESP 直启** 从源码构建、补丁配方与刷入说明见 [HMOS7_130_SP12_BUILD_AND_FLASH.md](HMOS7_130_SP12_BUILD_AND_FLASH.md)。
+
 在 WSL 使用 `tools/build_current.py`。它只编译显式选定的目标，不自动刷写或连接设备。
 
 ```sh
